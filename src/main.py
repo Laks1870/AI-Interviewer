@@ -1,26 +1,25 @@
-"""Minimal copilot as a program for Docker and for --cmd (format example).
+"""AI Interviewer copilot entrypoint for Docker and --cmd.
 
-It reads one JSON request per line from standard input and writes one JSON
-reply per line to standard output. Standard output carries replies only;
-anything else goes to standard error.
-
-The class is the same as in examples/notebook/minimal_copilot.ipynb. It
-uses no model and no packages, cites real evidence and judges nothing.
-It is a format example, not a baseline to beat.
-
-Try it from the kit folder:
-
-    python3 -m harness run --cmd "python3 examples/docker/copilot.py" --script examples/scripts/demo_script.json
+Reads one JSON request per line from standard input and writes one JSON reply
+per line to standard output. Standard output carries replies only; diagnostics
+go to standard error.
 """
 
 import json
+import os
 import re
 import subprocess
 import sys
 import traceback
 
+try:
+    from src.analysis import analyze_repo, split_and_check_claim
+except ModuleNotFoundError as exc:
+    if exc.name != "src":
+        raise
+    from analysis import analyze_repo, split_and_check_claim
 QUESTION_LIMIT = 10
-# In AI-only mode this example ends the interview itself after this many questions.
+# In AI-only mode this ends the interview itself after this many questions.
 AI_ONLY_QUESTIONS = 5
 
 # One generic question per turn: (area, question, reason). {project} becomes the project name.
@@ -66,6 +65,13 @@ def read_text(path):
         return handle.read().decode("utf-8", "replace")
 
 
+def read_optional_text(path):
+    """Read a file if the path is set and exists on disk; otherwise return None."""
+    if not path or not os.path.isfile(path):
+        return None
+    return read_text(path)
+
+
 def has_text(value):
     return re.search(r"\S", value) is not None
 
@@ -94,24 +100,6 @@ def regular_files(repo_path):
     return paths
 
 
-def line_count(repo_path, path):
-    """Number of lines of a file on main. Lines end at the byte \\n only, as in the harness."""
-    lines = git(repo_path, "cat-file", "blob", "main:" + path).split(b"\n")
-    if lines[-1] == b"":
-        lines.pop()
-    return len(lines)
-
-
-def first_lines(repo_path, paths):
-    """Code evidence for the first lines of the README, or of another file when there is no README."""
-    readmes = [path for path in paths if "/" not in path and path.lower().startswith("readme")]
-    for path in readmes + paths:
-        count = line_count(repo_path, path)
-        if count > 0:
-            return {"path": path, "start_line": 1, "end_line": min(count, 3)}
-    return None
-
-
 def bullet_text(line):
     """The text of a bulleted line, or None when the line is not a bullet."""
     match = BULLET.fullmatch(line.strip())
@@ -119,13 +107,7 @@ def bullet_text(line):
 
 
 def bullet_items(lines):
-    """The bulleted items among some lines, each as one line of text.
-
-    A long bullet may be wrapped. An indented line of text directly below a
-    bullet, which is not a bullet itself, belongs to that bullet and is joined
-    to it with one space. The harness ignores differences in spaces and line
-    breaks when it looks for a quote, so the joined line is still a valid quote.
-    """
+    """The bulleted items among some lines, each as one line of text."""
     items = []
     wrapped = False
     for line in lines:
@@ -140,13 +122,7 @@ def bullet_items(lines):
 
 
 def requirement_lines(job_lines):
-    """The bulleted items of the "Requirements" section of a job description.
-
-    The section runs from a heading that starts with "Requirements" to the next
-    heading of the same or a higher level. Bullets in other sections (company
-    facts, what the company offers) are not requirements. A job description
-    without such a heading gives all its bulleted items.
-    """
+    """The bulleted items of the "Requirements" section of a job description."""
     section = []
     level = None
     has_section = False
@@ -165,11 +141,7 @@ def requirement_lines(job_lines):
 
 
 def find_in_resume(resume_lines, repo):
-    """Project name and claim bullets for a repository, found through its link in the resume.
-
-    The name is the start of the line that holds the link, or of the line above
-    it when the link stands alone. The claims are the bullets that follow.
-    """
+    """Project name and claim bullets for a repository, found through its link in the resume."""
     link = re.compile(re.escape(repo["url"]) + r"(?![\w-])")
     for index, line in enumerate(resume_lines):
         match = link.search(line)
@@ -197,12 +169,12 @@ def first_words(answer, count=8):
 
 
 class MinimalCopilot(object):
-    """Format example. It reads the files, cites real evidence and judges nothing."""
+    """Interview copilot backed by deterministic git and build-log checks."""
 
     def start(self, resume, repos, job_description, build_results, mode):
-        # mode is "copilot" (an interviewer asks the questions) or "ai_only" (no interviewer).
         self.mode = mode
-        resume_lines = read_text(resume["text_path"]).split("\n")
+        resume_text = read_text(resume["text_path"])
+        resume_lines = resume_text.split("\n")
         job_lines = read_text(job_description["path"]).split("\n")
         builds = dict((result["repo"], result) for result in build_results)
         self.requirements = requirement_lines(job_lines)
@@ -210,33 +182,89 @@ class MinimalCopilot(object):
         self.turns = []
         self.question = ""
         brief_projects = []
+
         for repo in repos:
             name, claims = find_in_resume(resume_lines, repo)
             while any(name == project["name"] for project in self.projects):
                 name = "%s (%s)" % (name, repo["name"])
+
             paths = regular_files(repo["path"])
             head = git(repo["path"], "rev-parse", "main").decode("ascii").strip()
             commits = int(git(repo["path"], "rev-list", "--count", "main").decode("ascii"))
             commit_evidence = {"type": "commit", "repo": repo["name"], "commit": head}
             evidence = [commit_evidence]
+
+            repo_summary = analyze_repo(repo["path"], resume_text, ref="main")
+            authors = repo_summary["authors"]
+            big = repo_summary["biggest_commit"]
+            matched_email = repo_summary["matched_email"]
+
+            if repo_summary["commit_count"] > 0:
+                first_day = repo_summary["first_date"][:10]
+                last_day = repo_summary["last_date"][:10]
+                span_text = (
+                    "The branch main has %d commit(s) spanning %.1f day(s) (%s to %s). "
+                    "The latest commit is %s."
+                    % (repo_summary["commit_count"], repo_summary["span_days"], first_day, last_day, head[:10])
+                )
+            else:
+                span_text = "The branch main has 0 commits."
+
             statements = [{
-                "text": "The branch main has %d commit(s). The latest one is %s." % (commits, head[:10]),
+                "text": span_text,
                 "evidence": [commit_evidence],
             }]
-            code = first_lines(repo["path"], paths)
-            if code is not None:
-                code_evidence = dict({"type": "code", "repo": repo["name"]}, **code)
-                evidence.append(code_evidence)
+
+            author_parts = [
+                "%s (%d)" % (email, info["count"])
+                for email, info in authors.items()
+            ]
+            statements.append({
+                "text": "Commit authors (%d): %s." % (len(authors), ", ".join(author_parts) or "none"),
+                "evidence": [commit_evidence],
+            })
+
+            if big["biggest_hash"] is not None:
+                big_evidence = {
+                    "type": "commit",
+                    "repo": repo["name"],
+                    "commit": big["biggest_hash"],
+                }
+                if big_evidence not in evidence:
+                    evidence.append(big_evidence)
                 statements.append({
-                    "text": "The repository has %d file(s) on main. The cited lines are the start of %s."
-                    % (len(paths), code["path"]),
-                    "evidence": [code_evidence, commit_evidence],
+                    "text": (
+                        "Largest commit by changed lines (with -M rename detection): %s "
+                        "(%d/%d lines, %.1f%%) - %s."
+                        % (
+                            big["biggest_hash"][:10],
+                            big["biggest_lines"],
+                            big["total_lines_changed"],
+                            big["biggest_share"] * 100.0,
+                            big["biggest_subject"],
+                        )
+                    ),
+                    "evidence": [big_evidence],
                 })
+
+            if matched_email is not None:
+                match_text = "Candidate handle matched commit author email %s from resume URLs." % matched_email
+            else:
+                match_text = "No unique commit author email matched a handle in the resume URLs."
+            statements.append({
+                "text": match_text,
+                "evidence": [commit_evidence],
+            })
             build = builds.get(repo["name"])
+            log_texts = []
             if build is not None:
+                build_log_text = read_optional_text(build.get("build_log_path"))
+                run_output_text = read_optional_text(build.get("run_output_path"))
+                log_texts = [build_log_text, run_output_text]
+
                 build_evidence = {"type": "build", "repo": repo["name"]}
-                log_lines = [line.strip() for line in read_text(build["build_log_path"]).split("\n")]
-                log_lines = [line for line in log_lines if has_text(line)]
+                source_log = build_log_text or run_output_text or ""
+                log_lines = [line.strip() for line in source_log.split("\n") if has_text(line)]
                 if log_lines:
                     build_evidence["quote"] = log_lines[0][:120]
                 statements.append({
@@ -244,27 +272,75 @@ class MinimalCopilot(object):
                     % (build["build_command"], build["build_exit_code"], build["status"]),
                     "evidence": [build_evidence],
                 })
+
+            git_span_evidence = []
+            if repo_summary["first_hash"]:
+                git_span_evidence.append({
+                    "type": "commit",
+                    "repo": repo["name"],
+                    "commit": repo_summary["first_hash"],
+                })
+            if repo_summary["last_hash"] and repo_summary["last_hash"] != repo_summary["first_hash"]:
+                git_span_evidence.append({
+                    "type": "commit",
+                    "repo": repo["name"],
+                    "commit": repo_summary["last_hash"],
+                })
+
+            claim_entries = []
+            for line in claims:
+                claim_text = bullet_text(line)
+                for item in split_and_check_claim(
+                    claim_text,
+                    log_texts,
+                    git_span_days=repo_summary["span_days"],
+                    commit_count=repo_summary["commit_count"],
+                    commits=repo_summary["commits"],
+                ):
+                    claim_evidence = [{"type": "resume", "quote": item["resume_quote"]}]
+                    if item["build_quote"] is not None:
+                        claim_evidence.append({
+                            "type": "build",
+                            "repo": repo["name"],
+                            "quote": item["build_quote"],
+                        })
+                    if item.get("uses_git_evidence"):
+                        claim_evidence.extend(git_span_evidence)
+                    for commit_hash in item.get("commit_hashes", []):
+                        claim_evidence.append({
+                            "type": "commit",
+                            "repo": repo["name"],
+                            "commit": commit_hash,
+                        })
+                    claim_entries.append({
+                        "claim": item["claim"],
+                        "status": item["status"],
+                        "evidence": claim_evidence,
+                    })
+           
             self.projects.append({
                 "name": name, "repo": repo["name"], "commits": commits, "evidence": evidence,
             })
             brief_projects.append({
                 "name": name,
                 "repo": repo["name"],
-                "overview": "Repository %s with %d file(s) and %d commit(s) on main."
-                % (repo["name"], len(paths), commits),
-                "relevance": "Not judged. This example does not compare the project with the job description.",
+                "overview": (
+                    "Repository %s has %d file(s), %d commit(s), and %d author(s) spanning %.1f day(s)."
+                    % (repo["name"], len(paths), repo_summary["commit_count"], len(authors), repo_summary["span_days"])
+                ),
+                "relevance": "Not yet ranked against the job description.",
                 "build_status": build["status"] if build is not None else "unknown",
-                "claims": [
-                    {"claim": bullet_text(line), "status": "unverifiable",
-                     "evidence": [{"type": "resume", "quote": line}]}
-                    for line in claims
-                ],
+                "claims": claim_entries,
                 "statements": statements,
             })
+
         return {
-            "summary": "Format example only. %d project(s) were matched to repositories by the links in "
-            "the resume. Nothing is judged: every claim is marked unverifiable and the projects are "
-            "listed in the order given, not ranked." % len(brief_projects),
+            "summary": (
+                "Analyzed %d project(s) matched from resume links using git history on main "
+                "and build/run logs. Test-count claims were checked against build and run output; "
+                "projects are currently in resume order pending job-relevance ranking."
+                % len(brief_projects)
+            ),
             "projects": brief_projects,
             "plan": [{"area": area, "focus": focus} for area, focus in PLAN],
         }
@@ -274,9 +350,7 @@ class MinimalCopilot(object):
         if number > QUESTION_LIMIT:
             return {"question": None, "reason": "The limit of %d questions is reached." % QUESTION_LIMIT}
         if self.mode == "ai_only" and number > AI_ONLY_QUESTIONS:
-            # In AI-only mode a null question ends the interview. A real system ends it
-            # when it has enough evidence. This example just stops after a fixed number.
-            return {"question": None, "reason": "AI-only mode: this example stops after %d questions."
+            return {"question": None, "reason": "AI-only mode: stopping after %d questions."
                     % AI_ONLY_QUESTIONS}
         area, question, reason = QUESTIONS[number - 1]
         if not self.projects:
@@ -298,8 +372,8 @@ class MinimalCopilot(object):
         words, quote = first_words(candidate_answer)
         self.turns.append({"question": self.question, "words": words, "quote": quote})
         feedback = {
-            "assessment": "Turn %d is recorded. The answer has %d word(s). This example does not "
-            "judge answers." % (len(self.turns), words),
+            "assessment": "Turn %d is recorded. The answer has %d word(s). Answer grading is not yet enabled."
+            % (len(self.turns), words),
             "follow_up": None,
         }
         if words == 0:
@@ -316,7 +390,7 @@ class MinimalCopilot(object):
 
     def notes(self):
         unclear = [
-            {"text": "Whether the candidate wrote %s is not judged by this example." % project["name"],
+            {"text": "Whether the candidate wrote %s is not yet judged." % project["name"],
              "evidence": project["evidence"]}
             for project in self.projects
         ]
@@ -334,9 +408,8 @@ class MinimalCopilot(object):
         return {
             "verdict": "Inconclusive",
             "evidence": self.answer_evidence(),
-            "summary": "Format example only. It judges nothing, so the verdict is Inconclusive and "
-            "every level is null. A null level here means the area was not assessed. It does not "
-            "mean the candidate failed to reach level 1. %d answer(s) were recorded." % len(self.turns),
+            "summary": "Interview grading is not yet enabled, so the verdict is Inconclusive and "
+            "every level is null (not assessed). %d answer(s) were recorded." % len(self.turns),
             "projects": [
                 {"name": project["name"], "repo": project["repo"], "verdict": "Inconclusive",
                  "evidence": project["evidence"]}
@@ -363,13 +436,10 @@ class MinimalCopilot(object):
         }
 
     def rank(self, job_description, reports):
-        # Called on its own, on a new object, after the interviews. start is not called first.
-        # Each entry of reports has "candidate" (the candidate id) and "report" (that
-        # candidate's final report). This example compares nothing and keeps the order given.
         return {
             "ranking": [
                 {"candidate": entry["candidate"],
-                 "reason": "Format example only. Nothing is compared: the order given is kept."}
+                 "reason": "Ranking is not yet enabled: the order given is kept."}
                 for entry in reports
             ],
         }
