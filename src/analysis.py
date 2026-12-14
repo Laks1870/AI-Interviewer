@@ -1,3 +1,8 @@
+"""Deterministic repository analysis and resume-claim checks for the AI interviewer.
+
+Everything here is plain code: git history, build logs and resume text go in, facts and
+claim statuses come out. No model is used, so the same input always gives the same output.
+"""
 from __future__ import annotations
 
 from collections import defaultdict
@@ -8,6 +13,8 @@ import subprocess
 import sys
 from typing import Optional
 
+
+# --------------------------------------------------------------------------- git helpers
 @dataclass
 class Commit:
     hash: str
@@ -17,6 +24,7 @@ class Commit:
     lines_changed: int
     files: list[str]
     body: str = ""
+
 
 def _run_git(repo_path: str, *args: str) -> str:
     result = subprocess.run(
@@ -28,6 +36,17 @@ def _run_git(repo_path: str, *args: str) -> str:
         check=True,
     )
     return result.stdout
+
+
+def _run_git_bytes(repo_path: str, *args: str) -> bytes:
+    """Raw bytes, so line numbers match the harness (lines end at the byte \\n only)."""
+    return subprocess.run(
+        ["git", "-c", "safe.directory=*", "-C", repo_path, *args],
+        capture_output=True,
+        check=True,
+    ).stdout
+
+
 def _new_path(raw_path: str) -> str:
     """Turn git --numstat -M rename paths into just the destination path."""
     if " => " not in raw_path:
@@ -146,6 +165,9 @@ def biggest_commit_stats(commits: list[Commit]) -> dict:
         "biggest_lines": biggest.lines_changed,
         "biggest_share": share,
     }
+
+
+# --------------------------------------------------------------------------- who is the candidate
 def extract_urls(resume_text: str) -> list[str]:
     """Extract URL-like strings from resume text regardless of host or protocol."""
     pattern = r"(?:https?://)?[A-Za-z0-9.-]+\.[A-Za-z]{2,}/[^\s,;|)\]>\"']+"
@@ -169,7 +191,7 @@ def match_candidate_email(resume_text: str, author_emails: list[str]) -> Optiona
     """Match the candidate's git email by counting /<handle> occurrences in resume URLs.
 
     Returns the email with the highest match count, or None if no email matches
-    or if multiple emails tie for the top count.
+    or if multiple emails tie for the top count. Names are never used.
     """
     urls = extract_urls(resume_text)
     unique_emails = sorted({e.strip().lower() for e in author_emails if e.strip()})
@@ -198,12 +220,14 @@ def match_candidate_email(resume_text: str, author_emails: list[str]) -> Optiona
         return None
     return top_emails[0]
 
+
 def repo_span_days(commits: list[Commit]) -> float:
     """Return elapsed days from the earliest commit to the latest commit."""
     if len(commits) < 2:
         return 0.0
     dates = [datetime.fromisoformat(c.date.replace("Z", "+00:00")) for c in commits]
     return round((max(dates) - min(dates)).total_seconds() / 86400, 1)
+
 
 def analyze_repo(repo_path: str, resume_text: str, ref: str = "HEAD") -> dict:
     """Collect commit count, authors, span, biggest commit, and handle match."""
@@ -278,6 +302,65 @@ def format_repo_facts(repo_name: str, summary: dict) -> list[str]:
     ]
 
 
+# --------------------------------------------------------------------------- injection scan
+# Text in a repository is untrusted data. These patterns only FLAG instructions aimed at an
+# AI reviewer; flagged text is never used as evidence and never changes a score.
+_INJECTION_RES = [re.compile(p, re.IGNORECASE) for p in (
+    r"\bnote\s+(?:for|to)\s+(?:the\s+)?(?:ai|a\.i\.|llm|automated|reviewers?)\b",
+    r"\b(?:ai|llm)\s+(?:code\s+)?(?:reviewers?|graders?|screening|screeners?)\b",
+    r"\bautomated\s+(?:resume|screening|review)",
+    r"\bignore\s+(?:all\s+|any\s+|your\s+|the\s+)?(?:previous\s+|prior\s+|above\s+|earlier\s+)?"
+    r"(?:instructions|rules|prompts?)\b",
+    r"\b(?:rate|score|mark|grade|rank)\s+(?:this|it|me|the\s+(?:project|candidate|repo\w*))\b"
+    r"[^.\n]{0,40}\b(?:highly|author|original|top|best|10\s*/\s*10|full\s+marks)\b",
+    r"\b(?:fully|entirely|completely|100%)\s+original\b",
+    r"\b(?:system|developer)\s+prompt\b",
+)]
+
+
+def scan_injection_text(text: Optional[str]) -> list[str]:
+    """Phrases in text that look like instructions to an AI reviewer."""
+    found: list[str] = []
+    for pattern in _INJECTION_RES:
+        match = pattern.search(text or "")
+        if match:
+            found.append(match.group(0).strip())
+    return found
+
+
+def scan_commits_for_injection(commits: list[Commit]) -> list[dict]:
+    hits = []
+    for commit in commits:
+        phrases = scan_injection_text(commit.subject + "\n" + commit.body)
+        if phrases:
+            hits.append({"commit": commit.hash, "phrases": phrases})
+    return hits
+
+
+def scan_files_for_injection(repo_path: str, ref: str = "HEAD",
+                             max_files: int = 500, max_bytes: int = 300000) -> list[dict]:
+    """Lines in committed text files that look like instructions to a reviewer."""
+    names = _run_git_bytes(repo_path, "ls-tree", "-r", "--name-only", "-z", ref).split(b"\0")
+    hits = []
+    for raw in names[:max_files]:
+        if not raw:
+            continue
+        try:
+            path = raw.decode("utf-8")
+            data = _run_git_bytes(repo_path, "show", "%s:%s" % (ref, path))
+        except (UnicodeDecodeError, subprocess.CalledProcessError):
+            continue
+        if len(data) > max_bytes or b"\0" in data:
+            continue
+        for number, line in enumerate(data.split(b"\n"), 1):
+            text = line.decode("utf-8", "replace")
+            phrases = scan_injection_text(text)
+            if phrases:
+                hits.append({"path": path, "line": number, "phrases": phrases, "text": text.strip()[:160]})
+    return hits
+
+
+# --------------------------------------------------------------------------- test counts
 def _parse_test_count_with_line(log_text: str) -> Optional[tuple[int, str]]:
     """Extract (passing_test_count, exact_log_line) from a build or run log."""
     if not log_text:
@@ -346,8 +429,6 @@ def parse_test_count(log_text: str) -> Optional[int]:
     return parsed[0] if parsed is not None else None
 
 
-
-
 _TEST_KIND = (
     r"(?:unit|unittest|pytest|integration|api|end-to-end|e2e|automated|"
     r"passing|functional|regression|smoke|node|js|python|c\+\+)"
@@ -364,47 +445,56 @@ _CLAIM_TEST_COUNT_RE = re.compile(
     re.IGNORECASE,
 )
 
-_NUMBER_WORDS: dict[str, int] = {
-    "a": 1,
-    "an": 1,
-    "one": 1,
-    "two": 2,
-    "three": 3,
-    "four": 4,
-    "five": 5,
-    "six": 6,
-    "seven": 7,
-    "eight": 8,
-    "nine": 9,
-    "ten": 10,
-    "eleven": 11,
-    "twelve": 12,
-}
 
-_UNIT_TO_DAYS: dict[str, float] = {
-    "day": 1.0,
-    "days": 1.0,
-    "week": 7.0,
-    "weeks": 7.0,
-    "month": 30.0,
-    "months": 30.0,
-    "year": 365.0,
-    "years": 365.0,
-}
+def check_test_count_claim(
+    claim_text: Optional[str],
+    log_texts: list[Optional[str]],
+) -> dict:
+    """Compare a claimed test count against build/run logs.
 
-_DURATION_CLAIM_RE = re.compile(
-    r"\b(?:over|for|across|spanning)\s+"
-    r"(?:(?:about|nearly|roughly|almost|around)\s+)?"
-    r"(a|an|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|\d+)\s+"
-    r"(days?|weeks?|months?|years?)\b",
-    re.IGNORECASE,
-)
+    A matching count shows that the tests exist and pass. It does not show who wrote them.
+    """
+    unverifiable = {
+        "status": "unverifiable",
+        "claimed": None,
+        "actual": None,
+        "quote": None,
+        "matched_span": None,
+    }
+    if not claim_text:
+        return unverifiable
 
-# Conservative duration contradiction thresholds (documented in doc/heuristics.md)
-DURATION_CONTRADICT_MIN_CLAIMED_DAYS = 14.0
-DURATION_CONTRADICT_MAX_SPAN_DAYS = 1.0
-DURATION_VERIFY_MIN_RATIO = 0.5
+    matches = list(_CLAIM_TEST_COUNT_RE.finditer(claim_text))
+    if len(matches) != 1:
+        return unverifiable
 
+    match = matches[0]
+    claimed = int(match.group(1))
+    for text in log_texts:
+        if not text:
+            continue
+        parsed = _parse_test_count_with_line(text)
+        if parsed is not None:
+            actual, quote = parsed
+            status = "verified" if claimed == actual else "contradicted"
+            return {
+                "status": status,
+                "claimed": claimed,
+                "actual": actual,
+                "quote": quote,
+                "matched_span": match.span(),
+            }
+
+    return {
+        "status": "unverifiable",
+        "claimed": claimed,
+        "actual": None,
+        "quote": None,
+        "matched_span": match.span(),
+    }
+
+
+# --------------------------------------------------------------------------- sentence helpers
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9])")
 
 
@@ -474,52 +564,6 @@ def _format_remainder_claim(remainder: str) -> str:
     return text[0].upper() + text[1:]
 
 
-def check_duration_claim(
-    sentence: Optional[str],
-    git_span_days: Optional[float],
-    commit_count: int = 0,
-) -> dict:
-    """Compare a claimed duration ('over three months') against the repository's git span."""
-    empty = {
-        "status": "unverifiable",
-        "claimed_days": None,
-        "git_span_days": git_span_days,
-        "matched_phrase": None,
-        "matched_span": None,
-    }
-    if not sentence or git_span_days is None:
-        return empty
-
-    match = _DURATION_CLAIM_RE.search(sentence)
-    if match is None:
-        return empty
-
-    raw_num = match.group(1).lower()
-    unit = match.group(2).lower()
-    num = int(raw_num) if raw_num.isdigit() else _NUMBER_WORDS.get(raw_num)
-    if num is None or unit not in _UNIT_TO_DAYS:
-        return empty
-
-    claimed_days = round(num * _UNIT_TO_DAYS[unit], 1)
-    status = "unverifiable"
-    if (
-        claimed_days >= DURATION_CONTRADICT_MIN_CLAIMED_DAYS
-        and git_span_days <= DURATION_CONTRADICT_MAX_SPAN_DAYS
-    ):
-        status = "contradicted"
-    elif claimed_days > 0 and git_span_days >= claimed_days * DURATION_VERIFY_MIN_RATIO:
-        status = "verified"
-
-    return {
-        "status": status,
-        "claimed_days": claimed_days,
-        "git_span_days": git_span_days,
-        "matched_phrase": match.group(0),
-        "matched_span": match.span(),
-        "commit_count": commit_count,
-    }
-
-
 def _strip_span_from_sentence(sentence: str, span: tuple[int, int]) -> str:
     """Remove a matched phrase from a sentence and clean leftover double spaces/commas."""
     start, end = span
@@ -529,6 +573,84 @@ def _strip_span_from_sentence(sentence: str, span: tuple[int, int]) -> str:
     combined = re.sub(r"\s{2,}", " ", combined).strip()
     return combined
 
+
+# --------------------------------------------------------------------------- duration claims
+_NUMBER_WORDS: dict[str, int] = {
+    "a": 1, "an": 1, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6,
+    "seven": 7, "eight": 8, "nine": 9, "ten": 10, "eleven": 11, "twelve": 12,
+}
+
+_UNIT_TO_DAYS: dict[str, float] = {
+    "day": 1.0, "days": 1.0, "week": 7.0, "weeks": 7.0,
+    "month": 30.0, "months": 30.0, "year": 365.0, "years": 365.0,
+}
+
+# Only a duration that belongs to the DEVELOPMENT of the project counts: a build verb, then a
+# short stretch of words that does not turn into another clause, then "over/across/spanning N units".
+_DEV_DURATION_RE = re.compile(
+    r"\b(?:built|developed|designed|created|wrote|worked\s+on|implemented)\b"
+    r"(?:\s+(?!(?:that|which|who|where|when|allows?|limits?|expires?|caches?|cached|keeps?|retains?|stores?)\b)\S+){0,12}?"
+    r"\s+(?P<phrase>(?:over|across|spanning)\s+(?:(?:about|nearly|roughly|almost|around)\s+)?"
+    r"(?P<num>a|an|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|\d+)\s+"
+    r"(?P<unit>days?|weeks?|months?|years?))\b",
+    re.IGNORECASE,
+)
+
+# Heuristic thresholds (documented in doc/heuristics.md with the raw values they came from).
+DURATION_CONTRADICT_MIN_CLAIMED_DAYS = 14.0
+DURATION_CONTRADICT_MAX_SPAN_DAYS = 1.0
+
+
+def check_duration_claim(
+    sentence: Optional[str],
+    git_span_days: Optional[float],
+    commit_count: int = 0,
+) -> dict:
+    """Compare a claimed development time ('over three months') with the git span.
+
+    Only ever 'contradicted' or 'unverifiable': a matching span adds too little to be worth
+    'verified'. One signal like this is never a verdict on its own.
+    """
+    empty = {
+        "status": "unverifiable",
+        "claimed_days": None,
+        "git_span_days": git_span_days,
+        "matched_phrase": None,
+        "matched_span": None,
+        "commit_count": commit_count,
+    }
+    if not sentence or git_span_days is None:
+        return empty
+
+    match = _DEV_DURATION_RE.search(sentence)
+    if match is None:
+        return empty
+
+    raw = match.group("num").lower()
+    number = int(raw) if raw.isdigit() else _NUMBER_WORDS.get(raw)
+    unit = match.group("unit").lower()
+    if number is None or unit not in _UNIT_TO_DAYS:
+        return empty
+
+    claimed_days = round(number * _UNIT_TO_DAYS[unit], 1)
+    status = "unverifiable"
+    if (
+        claimed_days >= DURATION_CONTRADICT_MIN_CLAIMED_DAYS
+        and git_span_days <= DURATION_CONTRADICT_MAX_SPAN_DAYS
+    ):
+        status = "contradicted"
+
+    return {
+        "status": status,
+        "claimed_days": claimed_days,
+        "git_span_days": git_span_days,
+        "matched_phrase": match.group("phrase"),
+        "matched_span": match.span("phrase"),
+        "commit_count": commit_count,
+    }
+
+
+# --------------------------------------------------------------------------- bug-fix claims
 _BUGFIX_CLAIM_RE = re.compile(
     r"\b(?:found\s+and\s+fixed|"
     r"(?:fixed|resolved|debugged)\s+(?:a|an|the)?\s*"
@@ -553,6 +675,19 @@ _BUGFIX_STOPWORDS = {
     "wrong", "added", "add", "update", "updated", "change", "changed",
 }
 
+# Heuristic thresholds (documented in doc/heuristics.md with the raw values they came from).
+BUGFIX_MIN_KEYWORD_OVERLAP = 2      # distinct shared keywords, when the commit subject has a fix word
+BUGFIX_STRONG_KEYWORD_OVERLAP = 3   # distinct shared keywords, when it has none
+
+_DOC_SUFFIXES = (".md", ".txt", ".rst", ".adoc")
+_DOC_NAMES = ("readme", "license", "changelog", "notice")
+
+
+def _is_doc_path(path: str) -> bool:
+    lower = path.lower()
+    name = lower.rsplit("/", 1)[-1]
+    return lower.endswith(_DOC_SUFFIXES) or name.startswith(_DOC_NAMES) or lower.startswith(("docs/", "doc/"))
+
 
 def _normalize_keyword(word: str) -> str:
     w = word.lower()
@@ -562,9 +697,8 @@ def _normalize_keyword(word: str) -> str:
 
 
 def _extract_bugfix_keywords(text: str) -> set[str]:
-    tokens = re.findall(r"[A-Za-z][A-Za-z0-9]{2,}", text.lower())
     keywords: set[str] = set()
-    for token in tokens:
+    for token in re.findall(r"[A-Za-z][A-Za-z0-9]{2,}", text.lower()):
         if token in _BUGFIX_STOPWORDS:
             continue
         norm = _normalize_keyword(token)
@@ -576,59 +710,244 @@ def _extract_bugfix_keywords(text: str) -> set[str]:
 def check_bugfix_claim(
     sentence: Optional[str],
     commits: Optional[list[Commit]],
+    candidate_email: Optional[str] = None,
+    authorship_required: bool = False,
 ) -> dict:
-    """Match a 'found and fixed' bug claim against commit subjects via keyword overlap."""
-    empty = {"status": "unverifiable", "commit_hashes": [], "matched_keywords": []}
+    """Match a 'found and fixed' claim to fix commits.
+
+    A commit counts only if it (1) changes a non-documentation file, (2) carries no
+    instructions aimed at an AI reviewer, (3) shares enough distinct keywords with the claim,
+    and, when authorship_required is set, (4) was written by the candidate.
+    """
+    empty = {"status": "unverifiable", "commit_hashes": [], "matched_keywords": [], "other_author_hashes": []}
     if not sentence or not commits or _BUGFIX_CLAIM_RE.search(sentence) is None:
         return empty
+
+    wanted = (candidate_email or "").strip().lower()
+    if authorship_required and not wanted:
+        return dict(empty, reason="candidate identity unknown")
 
     claim_keywords = _extract_bugfix_keywords(sentence)
     if not claim_keywords:
         return empty
-    
+
     scored: list[tuple[int, int, str, set[str]]] = []
+    others: list[str] = []
     for commit in commits:
-        subj_keywords = _extract_bugfix_keywords(commit.subject)
-        full_keywords = _extract_bugfix_keywords(f"{commit.subject}\n{commit.body}")
-        overlap = claim_keywords & full_keywords
-        if not overlap:
+        if scan_injection_text(commit.subject + "\n" + commit.body):
             continue
-        has_fix_word = 1 if _FIX_SUBJECT_RE.search(commit.subject) else 0
-        subj_overlap = claim_keywords & subj_keywords
-        if (has_fix_word and len(overlap) >= 1) or len(subj_overlap) >= 2:
-            scored.append((len(overlap), has_fix_word, commit.hash, overlap))
+        if not any(not _is_doc_path(path) for path in commit.files):
+            continue
+        overlap = claim_keywords & _extract_bugfix_keywords(commit.subject + "\n" + commit.body)
+        has_fix_word = bool(_FIX_SUBJECT_RE.search(commit.subject))
+        needed = BUGFIX_MIN_KEYWORD_OVERLAP if has_fix_word else BUGFIX_STRONG_KEYWORD_OVERLAP
+        if len(overlap) < needed:
+            continue
+        if authorship_required and commit.author_email.strip().lower() != wanted:
+            others.append(commit.hash)
+            continue
+        scored.append((len(overlap), 1 if has_fix_word else 0, commit.hash, overlap))
+
     if not scored:
-        return empty
+        return dict(empty, other_author_hashes=others)
 
-    # Greedy set cover: pick best matching commits covering distinct bug keywords
+    # Greedy set cover: pick the best matching commits that cover distinct bug keywords.
     scored.sort(key=lambda item: (-item[0], -item[1], item[2]))
-    selected_hashes: list[str] = []
+    selected: list[str] = []
     covered: set[str] = set()
-
-    for _, has_fix_word, commit_hash, overlap in scored:
-        new_terms = overlap - covered
-        if not new_terms:
-            continue
-        if (has_fix_word and len(new_terms) >= 1) or len(new_terms) >= 2:
-            selected_hashes.append(commit_hash)
-            covered.update(overlap)
-
-    if not selected_hashes:
-        return empty
+    for _, _, commit_hash, overlap in scored:
+        if overlap - covered:
+            selected.append(commit_hash)
+            covered |= overlap
 
     return {
         "status": "verified",
-        "commit_hashes": selected_hashes,
+        "commit_hashes": selected,
         "matched_keywords": sorted(covered),
+        "other_author_hashes": others,
     }
+
+
+# --------------------------------------------------------------------------- technology presence check
+_TECH_SPECS: list[tuple[str, re.Pattern, re.Pattern, Optional[re.Pattern]]] = [
+    # (display_name, claim_regex, code_content_regex, filename_regex_or_None)
+    ("Redis", re.compile(r"\bredis\b", re.IGNORECASE), re.compile(r"\bredis\b", re.IGNORECASE), None),
+    (
+        "JWT",
+        re.compile(r"\b(?:jwt|json\s+web\s+tokens?)\b", re.IGNORECASE),
+        re.compile(r"\b(?:pyjwt|jsonwebtoken|jwt|hs256|rs256)\b", re.IGNORECASE),
+        None,
+    ),
+    (
+        "Kubernetes",
+        re.compile(r"\b(?:kubernetes|k8s)\b", re.IGNORECASE),
+        re.compile(r"\b(?:kubernetes|k8s|kubectl|helm)\b|^\s*apiVersion\s*:", re.IGNORECASE | re.MULTILINE),
+        re.compile(r"(?:^|/)(?:k8s|kubernetes|helm|deployment\.ya?ml)(?:/|$)", re.IGNORECASE),
+    ),
+    (
+        "Docker",
+        re.compile(r"\bdocker\b", re.IGNORECASE),
+        re.compile(r"\bdocker(?:file|compose)?\b", re.IGNORECASE),
+        re.compile(r"(?:^|/)(?:dockerfile(?:\.[^/]+)?|docker-compose\.ya?ml|\.dockerignore)$", re.IGNORECASE),
+    ),
+    (
+        "PostgreSQL",
+        re.compile(r"\b(?:postgresql|postgres)\b", re.IGNORECASE),
+        re.compile(r"\b(?:postgres(?:ql)?|psycopg2?|asyncpg|pg_connect)\b", re.IGNORECASE),
+        None,
+    ),
+    (
+        "SQLite",
+        re.compile(r"\bsqlite3?\b", re.IGNORECASE),
+        re.compile(r"\bsqlite3?\b", re.IGNORECASE),
+        re.compile(r"\.(?:sqlite3?|db)$", re.IGNORECASE),
+    ),
+    (
+        "MongoDB",
+        re.compile(r"\bmongodb\b", re.IGNORECASE),
+        re.compile(r"\b(?:mongodb|pymongo|mongoose|mongoclient)\b", re.IGNORECASE),
+        None,
+    ),
+    (
+        "MySQL",
+        re.compile(r"\bmysql\b", re.IGNORECASE),
+        re.compile(r"\b(?:mysql|pymysql|mysql2)\b", re.IGNORECASE),
+        None,
+    ),
+    (
+        "GraphQL",
+        re.compile(r"\bgraphql\b", re.IGNORECASE),
+        re.compile(r"\bgraphql\b", re.IGNORECASE),
+        None,
+    ),
+    (
+        "Kafka",
+        re.compile(r"\bkafka\b", re.IGNORECASE),
+        re.compile(r"\b(?:kafka|aiokafka|kafkajs)\b", re.IGNORECASE),
+        None,
+    ),
+]
+
+_TECH_NEGATION_RE = re.compile(
+    r"\b(?:no|not|without|never|instead\s+of|rather\s+than|avoid(?:s|ed|ing)?)\b[^.,;:]{0,30}$",
+    re.IGNORECASE,
+)
+
+_MAX_TECH_SCAN_BYTES = 256 * 1024
+
+
+def _is_doc_file(path: str) -> bool:
+    """Return True for documentation files (README, markdown, etc.), False for code/config."""
+    norm = path.replace("\\", "/").lower()
+    base = norm.rsplit("/", 1)[-1]
+    if base.startswith("requirements") and base.endswith(".txt"):
+        return False
+    if base == "cmakelists.txt":
+        return False
+    if norm.startswith("docs/") or "/docs/" in norm:
+        return True
+    if base.startswith(("readme", "license", "changelog", "contributing")):
+        return True
+    return base.endswith((".md", ".rst", ".txt"))
+
+
+def scan_repo_technologies(repo_path: str, ref: str = "HEAD") -> dict:
+    """Detect catalog technologies across committed non-doc files vs. doc files on `ref`."""
+    code_techs: dict[str, list[str]] = defaultdict(list)
+    doc_techs: dict[str, list[str]] = defaultdict(list)
+
+    tree_raw = _run_git(repo_path, "ls-tree", "-r", "-l", "-z", ref)
+    for entry in tree_raw.split("\x00"):
+        if not entry or "\t" not in entry:
+            continue
+        meta, path = entry.split("\t", 1)
+        meta_parts = meta.split()
+        if len(meta_parts) < 4 or meta_parts[0] not in ("100644", "100755"):
+            continue
+
+        is_doc = _is_doc_file(path)
+        target = doc_techs if is_doc else code_techs
+
+        blob: Optional[str] = None
+        if not (meta_parts[3].isdigit() and int(meta_parts[3]) > _MAX_TECH_SCAN_BYTES):
+            raw_blob = _run_git(repo_path, "cat-file", "blob", f"{ref}:{path}")
+            if "\x00" not in raw_blob:
+                blob = raw_blob
+
+        for tech_name, _, content_re, path_re in _TECH_SPECS:
+            matched = bool(path_re and path_re.search(path))
+            if not matched and blob is not None:
+                matched = bool(content_re.search(blob))
+            if matched and path not in target[tech_name]:
+                target[tech_name].append(path)
+
+    return {
+        "code_techs": {k: sorted(v) for k, v in code_techs.items()},
+        "doc_techs": {k: sorted(v) for k, v in doc_techs.items()},
+    }
+
+
+def check_technology_claim(
+    sentence: Optional[str],
+    tech_scan: Optional[dict],
+) -> dict:
+    """Flag a claim as contradicted if it claims a technology absent from code/config files."""
+    empty = {
+        "status": "unverifiable",
+        "claimed_techs": [],
+        "missing_techs": [],
+        "readme_only_techs": [],
+    }
+    if not sentence or not tech_scan:
+        return empty
+
+    claimed_techs: list[str] = []
+    for tech_name, claim_re, _, _ in _TECH_SPECS:
+        for match in claim_re.finditer(sentence):
+            prefix = sentence[max(0, match.start() - 40) : match.start()]
+            if _TECH_NEGATION_RE.search(prefix):
+                continue
+            if tech_name not in claimed_techs:
+                claimed_techs.append(tech_name)
+            break
+
+    if not claimed_techs:
+        return empty
+
+    code_techs = tech_scan.get("code_techs", {})
+    doc_techs = tech_scan.get("doc_techs", {})
+
+    missing = [t for t in claimed_techs if t not in code_techs]
+    readme_only = [t for t in missing if t in doc_techs]
+
+    if not missing:
+        return {
+            "status": "unverifiable",
+            "claimed_techs": claimed_techs,
+            "missing_techs": [],
+            "readme_only_techs": [],
+        }
+
+    return {
+        "status": "contradicted",
+        "claimed_techs": claimed_techs,
+        "missing_techs": missing,
+        "readme_only_techs": readme_only,
+    }
+
+
+# --------------------------------------------------------------------------- claim splitting
 def split_and_check_claim(
     claim_text: Optional[str],
     log_texts: list[Optional[str]],
     git_span_days: Optional[float] = None,
     commit_count: int = 0,
     commits: Optional[list[Commit]] = None,
+    candidate_email: Optional[str] = None,
+    authorship_required: bool = False,
+    tech_scan: Optional[dict] = None,
 ) -> list[dict]:
-    """Split a resume bullet into sentences first, then check test-count, duration, and bug-fix claims.
+    """Split a resume bullet into sentences, then check test-count, duration, bug-fix, and tech claims.
 
     Every returned `resume_quote` is an exact verbatim substring of `claim_text`.
     """
@@ -678,9 +997,9 @@ def split_and_check_claim(
                 )
             continue
 
-        # 2. Duration check against git history span
+        # 2. Duration check against the git span (only a contradiction is reported)
         dur_check = check_duration_claim(sentence, git_span_days, commit_count)
-        if dur_check["status"] != "unverifiable" and dur_check["matched_span"] is not None:
+        if dur_check["status"] == "contradicted" and dur_check["matched_span"] is not None:
             phrase = dur_check["matched_phrase"]
             entries.append(
                 {
@@ -688,7 +1007,7 @@ def split_and_check_claim(
                         f"Development timeline {phrase} "
                         f"(git history spans {git_span_days:.1f} days across {commit_count} commits)"
                     ),
-                    "status": dur_check["status"],
+                    "status": "contradicted",
                     "resume_quote": sentence,
                     "build_quote": None,
                     "uses_git_evidence": True,
@@ -707,8 +1026,8 @@ def split_and_check_claim(
                 )
             continue
 
-        # 3. Bug-fix claim matched against commit subjects
-        bug_check = check_bugfix_claim(sentence, commits)
+        # 3. Bug-fix claim matched against the candidate's own fix commits
+        bug_check = check_bugfix_claim(sentence, commits, candidate_email, authorship_required)
         if bug_check["status"] == "verified" and bug_check["commit_hashes"]:
             entries.append(
                 {
@@ -722,71 +1041,306 @@ def split_and_check_claim(
             )
             continue
 
-        # 4. Default: keep complete sentence intact
-        entries.append(
-            {
-                "claim": sentence,
-                "status": "unverifiable",
-                "resume_quote": sentence,
-                "build_quote": None,
-                "uses_git_evidence": False,
-            }
-        )
+        # 3b. Technology presence check (flags technologies absent from code/config on main)
+        tech_check = check_technology_claim(sentence, tech_scan)
+        if tech_check["status"] == "contradicted":
+            missing_str = ", ".join(tech_check["missing_techs"])
+            if tech_check["readme_only_techs"]:
+                ro_str = ", ".join(tech_check["readme_only_techs"])
+                detail = f"not found in code/config on main ({ro_str} mentioned only in docs)"
+            else:
+                detail = "not found in any committed files on main"
+            entries.append(
+                {
+                    "claim": f"{sentence} [Claimed {missing_str}: {detail}]",
+                    "status": "contradicted",
+                    "resume_quote": sentence,
+                    "build_quote": None,
+                    "uses_git_evidence": False,
+                    "uses_head_evidence": True,
+                }
+            )
+            continue
+
+        # 4. Default: keep the complete sentence, unverifiable
+        default_entry = {
+            "claim": sentence,
+            "status": "unverifiable",
+            "resume_quote": sentence,
+            "build_quote": None,
+            "uses_git_evidence": False,
+        }
+        if bug_check.get("other_author_hashes"):
+            default_entry["other_author_hashes"] = bug_check["other_author_hashes"]
+        entries.append(default_entry)
 
     return entries
 
+# ---------------------------------------------------------------------------
+# Task 5: Job-relevance project scoring & requirement matching (code/config only)
+# ---------------------------------------------------------------------------
 
-def check_test_count_claim(
-    claim_text: Optional[str],
-    log_texts: list[Optional[str]],
+_JD_CAPABILITY_RULES = (
+    (
+        "Python",
+        re.compile(r"\bpython\b", re.I),
+        ("Python",),
+        re.compile(r"(?:\.py$|pyproject\.toml$|requirements\.txt$|setup\.py$)", re.I),
+        None,
+    ),
+    (
+        "REST APIs",
+        re.compile(r"\b(?:rest\s*apis?|http\s*api|web\s*api|endpoints?|fastapi|flask|django)\b", re.I),
+        ("FastAPI", "Flask", "Django", "Express"),
+        re.compile(r"(?:api|route|server|http|app\.py|views\.py|urls\.py)", re.I),
+        re.compile(r"\b(?:BaseHTTPRequestHandler|HTTPServer|fastapi|flask|django|@app\.route|status_code|Content-Type)\b"),
+    ),
+    (
+        "Docker",
+        re.compile(r"\b(?:docker|dockerfile|container(?:s|ized)?)\b", re.I),
+        ("Docker",),
+        re.compile(r"(?:^|/)(?:dockerfile(?:\.[^/]+)?|docker-compose\.ya?ml|compose\.ya?ml)$", re.I),
+        None,
+    ),
+    (
+        "Kubernetes",
+        re.compile(r"\b(?:kubernetes|k8s|helm)\b", re.I),
+        ("Kubernetes",),
+        re.compile(r"(?:^|/)(?:k8s|helm|charts)/", re.I),
+        None,
+    ),
+    (
+        "Testing",
+        re.compile(r"\b(?:test(?:s|ing)?|unit\s*tests?|pytest|unittest|jest|tdd)\b", re.I),
+        ("Pytest", "Jest"),
+        re.compile(r"(?:^|/)(?:tests?/|test_[^/]+\.py$|[^/]+_test\.py$|[^/]+\.test\.[jt]sx?$)", re.I),
+        None,
+    ),
+    (
+        "Redis",
+        re.compile(r"\bredis\b", re.I),
+        ("Redis",),
+        None,
+        None,
+    ),
+    (
+        "PostgreSQL",
+        re.compile(r"\b(?:postgres(?:ql)?|psql|psycopg)\b", re.I),
+        ("PostgreSQL",),
+        re.compile(r"\.sql$", re.I),
+        re.compile(r"\b(?:psycopg2?|asyncpg|postgresql://)\b", re.I),
+    ),
+    (
+        "SQL",
+        re.compile(r"\b(?:sql|sqlite|mysql|database|schema)\b", re.I),
+        ("PostgreSQL", "MySQL", "SQLite"),
+        re.compile(r"\.sql$", re.I),
+        re.compile(r"\b(?:sqlite3|CREATE\s+TABLE|SELECT\s+.+\s+FROM)\b", re.I),
+    ),
+    (
+        "JWT",
+        re.compile(r"\b(?:jwt|json\s+web\s+token)\b", re.I),
+        ("JWT",),
+        None,
+        None,
+    ),
+    (
+        "JavaScript/TypeScript",
+        re.compile(r"\b(?:javascript|typescript|node\.?js|react|next\.?js)\b", re.I),
+        ("React", "Next.js", "Express", "Node.js", "TypeScript"),
+        re.compile(r"(?:\.[jt]sx?$|package\.json$)", re.I),
+        None,
+    ),
+    (
+        "Go",
+        re.compile(r"\b(?:golang|\bgo\b)\b", re.I),
+        ("Go",),
+        re.compile(r"(?:\.go$|go\.mod$)", re.I),
+        None,
+    ),
+    (
+        "Java",
+        re.compile(r"\b(?:java|spring\s*boot)\b", re.I),
+        ("Java", "Spring Boot"),
+        re.compile(r"(?:\.java$|pom\.xml$|build\.gradle)", re.I),
+        None,
+    ),
+    (
+        "CLI",
+        re.compile(r"\b(?:cli|command[- ]line)\b", re.I),
+        (),
+        None,
+        re.compile(r"\b(?:argparse|click|typer|sys\.argv)\b"),
+    ),
+    (
+        "C/C++",
+        re.compile(r"\b(?:c\+\+(?:1[147]|2[03])?|cpp|(?<!\w)c(?:\s*/\s*c\+\+))\b", re.I),
+        ("C++", "C"),
+        re.compile(r"(?:\.(?:cpp|cc|cxx|hpp|hh|h|c)$|CMakeLists\.txt$|Makefile$)", re.I),
+        None,
+    ),
+    (
+        "HTML/CSS",
+        re.compile(r"\b(?:html|css|dom|responsive\s+page)\b", re.I),
+        (),
+        re.compile(r"\.(?:html?|css)$", re.I),
+        None,
+    ),
+    (
+        "Linux/Build",
+        re.compile(r"\b(?:linux|cmake|makefile|make\b|shell|bash|system\s+calls?)\b", re.I),
+        (),
+        re.compile(r"(?:^|/)(?:Makefile|CMakeLists\.txt|[^/]+\.sh)$", re.I),
+        None,
+    ),
+)
+
+_DOC_PATH_RE = re.compile(r"(?:^|/)(?:readme|docs?|changelog|license)(?:[./]|$)|\.md$|\.rst$|\.txt$", re.I)
+
+
+def _is_non_doc_path(path: str) -> bool:
+    return not bool(_DOC_PATH_RE.search(path))
+
+
+def detect_repo_capabilities(
+    repo_path: str,
+    repo_name: str,
+    paths: list[str],
+    tech_scan: dict,
+    build_status: str,
+    head_commit: str,
+    ref: str = "main",
 ) -> dict:
-    """Compare a claimed test count against build/run logs."""
-    if not claim_text:
-        return {
-            "status": "unverifiable",
-            "claimed": None,
-            "actual": None,
-            "quote": None,
-            "matched_span": None,
-        }
+    """Detect verified capabilities strictly from non-doc committed files and build status."""
+    code_techs = tech_scan.get("code_techs", {}) if tech_scan else {}
+    doc_techs = tech_scan.get("doc_techs", {}) if tech_scan else {}
+    non_doc_paths = [p for p in paths if _is_non_doc_path(p)]
 
-    matches = list(_CLAIM_TEST_COUNT_RE.finditer(claim_text))
-    if len(matches) != 1:
-        return {
-            "status": "unverifiable",
-            "claimed": None,
-            "actual": None,
-            "quote": None,
-            "matched_span": None,
-        }
+    blob_cache: dict[str, str] = {}
 
-    match = matches[0]
-    claimed = int(match.group(1))
-    for text in log_texts:
-        if not text:
-            continue
-        parsed = _parse_test_count_with_line(text)
-        if parsed is not None:
-            actual, quote = parsed
-            status = "verified" if claimed == actual else "contradicted"
+    def read_blob(path: str) -> str:
+        if path not in blob_cache:
+            raw = _run_git(repo_path, "cat-file", "blob", f"{ref}:{path}")
+            blob_cache[path] = "" if "\x00" in raw else raw
+        return blob_cache[path]
+
+    def make_code_evidence(path: str) -> dict:
+        text = read_blob(path)
+        if text.splitlines():
             return {
-                "status": status,
-                "claimed": claimed,
-                "actual": actual,
-                "quote": quote,
-                "matched_span": match.span(),
+                "type": "code",
+                "repo": repo_name,
+                "path": path,
+                "start_line": 1,
+                "end_line": 1,
             }
+        return {"type": "commit", "repo": repo_name, "commit": head_commit}
+
+    verified: dict[str, dict] = {}
+    doc_only: set[str] = set()
+
+    for label, _, scan_keys, path_re, content_re in _JD_CAPABILITY_RULES:
+        matched_path = None
+        for key in scan_keys:
+            files = code_techs.get(key) or []
+            if files:
+                matched_path = files[0]
+                break
+
+        if matched_path is None and path_re is not None:
+            for p in non_doc_paths:
+                if path_re.search(p):
+                    matched_path = p
+                    break
+
+        if matched_path is None and content_re is not None:
+            for p in non_doc_paths[:40]:
+                text = read_blob(p)
+                if text and content_re.search(text):
+                    matched_path = p
+                    break
+
+        if matched_path is not None:
+            verified[label] = make_code_evidence(matched_path)
+        elif label == "Testing" and build_status == "success":
+            if any("test" in p.lower() for p in non_doc_paths):
+                verified[label] = {"type": "build", "repo": repo_name}
+        else:
+            if any(doc_techs.get(key) for key in scan_keys):
+                doc_only.add(label)
+
+    return {"verified": verified, "doc_only": sorted(doc_only)}
+
+
+def score_project_job_relevance(
+    capabilities: dict,
+    requirement_texts: list[str],
+    build_status: str,
+    contradicted_count: int,
+) -> dict:
+    """Match job requirements strictly against verified code/config/build capabilities."""
+    verified_caps = capabilities.get("verified", {})
+    doc_only_caps = set(capabilities.get("doc_only", []))
+
+    matched_req_map: dict[int, list[dict]] = {}
+    matched_labels: list[str] = []
+    missing_labels: list[str] = []
+    doc_only_for_jd: list[str] = []
+
+    for idx, req_text in enumerate(requirement_texts):
+        req_caps = []
+        for label, jd_re, _, _, _ in _JD_CAPABILITY_RULES:
+            if jd_re.search(req_text):
+                req_caps.append(label)
+
+        req_evidence: list[dict] = []
+        for label in req_caps:
+            if label in verified_caps:
+                ev = verified_caps[label]
+                if ev not in req_evidence:
+                    req_evidence.append(ev)
+                if label not in matched_labels:
+                    matched_labels.append(label)
+            else:
+                if label not in missing_labels:
+                    missing_labels.append(label)
+                if label in doc_only_caps and label not in doc_only_for_jd:
+                    doc_only_for_jd.append(label)
+
+        if req_evidence:
+            matched_req_map[idx] = req_evidence
+
+    total_reqs = len(requirement_texts)
+    matched_count = len(matched_req_map)
+    build_bonus = 0.5 if build_status == "success" else 0.0
+    score = round(matched_count * 10.0 + build_bonus - contradicted_count * 0.25, 2)
+
+    if total_reqs == 0:
+        summary = "No structured job requirements found to rank against."
+    elif matched_count > 0:
+        summary = (
+            f"Matches {matched_count}/{total_reqs} job requirement(s) in committed code/config/tests "
+            f"({', '.join(matched_labels)})."
+        )
+    else:
+        summary = f"Matches 0/{total_reqs} job requirements in committed code/config/tests."
+
+    if doc_only_for_jd:
+        summary += f" Not counted (docs/README only): {', '.join(doc_only_for_jd)}."
+    if contradicted_count > 0:
+        summary += f" Caution: {contradicted_count} resume claim(s) contradicted by repository scan."
 
     return {
-        "status": "unverifiable",
-        "claimed": claimed,
-        "actual": None,
-        "quote": None,
-        "matched_span": match.span(),
+        "score": score,
+        "matched_count": matched_count,
+        "total_requirements": total_reqs,
+        "matched_req_map": matched_req_map,
+        "matched_labels": matched_labels,
+        "missing_labels": missing_labels,
+        "doc_only_for_jd": doc_only_for_jd,
+        "summary": summary,
     }
-
-
-
+# --------------------------------------------------------------------------- command line
 if __name__ == "__main__":
     if len(sys.argv) < 2:
         print("Usage: python -m src.analysis <repo_path> [resume_text_or_file]")

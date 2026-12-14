@@ -15,14 +15,18 @@ from src.analysis import (
     biggest_commit_stats,
     check_bugfix_claim,
     check_duration_claim,
+    check_technology_claim,
     check_test_count_claim,
     format_repo_facts,
     match_candidate_email,
     parse_test_count,
     read_commits,
+    scan_repo_technologies,
     split_and_check_claim,
     split_sentences,
 )
+
+
 def _force_remove(func, path, exc_info):
     """Clear read-only bits so shutil.rmtree can delete .git folders on Windows."""
     os.chmod(path, stat.S_IWRITE)
@@ -140,6 +144,7 @@ class TestAnalysis(unittest.TestCase):
         self.assertEqual(stats["tester@example.com"]["count"], 2)
         self.assertEqual(stats["alex@example.com"]["count"], 1)
         self.assertEqual(stats["zoe@example.com"]["count"], 1)
+
     def test_match_candidate_email_picks_most_frequent_any_host(self):
         resume = (
             "Profile: code.campus.edu/maya-dev\n"
@@ -156,7 +161,6 @@ class TestAnalysis(unittest.TestCase):
             "maya-dev@users.code.campus.edu",
         )
 
-
     def test_match_candidate_email_tie_returns_none(self):
         resume = (
             "Project 1: https://git.school.org/alice/one\n"
@@ -164,7 +168,6 @@ class TestAnalysis(unittest.TestCase):
         )
         emails = ["alice@example.org", "bob@example.org"]
         self.assertIsNone(match_candidate_email(resume, emails))
-
 
     def test_match_candidate_email_github_noreply(self):
         resume = (
@@ -179,6 +182,7 @@ class TestAnalysis(unittest.TestCase):
             match_candidate_email(resume, emails),
             "123456+maya-dev@users.noreply.github.com",
         )
+
     def test_biggest_commit_ignores_pure_renames(self):
         pkg_dir = Path(self.repo_dir) / "pkg"
         pkg_dir.mkdir()
@@ -192,6 +196,7 @@ class TestAnalysis(unittest.TestCase):
         # Commit 1 = 3 lines, Commit 2 = 4 lines, Commit 3 (rename) = 0 lines -> 4/7
         self.assertEqual(big["biggest_lines"], 4)
         self.assertEqual(big["biggest_share"], round(4 / 7, 3))
+
     def test_analyze_repo_and_format_facts(self):
         resume = "Profile: https://git.school.edu/tester\n"
         summary = analyze_repo(self.repo_dir, resume)
@@ -292,6 +297,7 @@ class TestAnalysis(unittest.TestCase):
 
         self.assertEqual(len(read_commits(self.repo_dir)), 3)
         self.assertEqual(len(read_commits(self.repo_dir, ref=base_branch)), 2)
+
     def test_check_test_count_claim_unit_and_api_and_non_generic_guard(self):
         node_27 = "# tests 27\n# pass 27\n# fail 0\n"
         api_check = check_test_count_claim("Wrote 27 unit and API tests", [node_27])
@@ -305,7 +311,6 @@ class TestAnalysis(unittest.TestCase):
         guard_check = check_test_count_claim("12 files and 3 tests", [py_3])
         self.assertEqual(guard_check["status"], "verified")
         self.assertEqual(guard_check["claimed"], 3)
-
 
     def test_split_and_check_claim_isolates_test_count_from_extra_claims(self):
         node_30 = "# tests 30\n# pass 30\n# fail 0\n"
@@ -332,6 +337,7 @@ class TestAnalysis(unittest.TestCase):
         self.assertEqual(len(single), 1)
         self.assertEqual(single[0]["claim"], "Wrote 27 unit and API tests")
         self.assertEqual(single[0]["status"], "verified")
+
     def test_split_sentences_preserves_dotted_tokens_and_separates_claims(self):
         parcel_bullet = (
             "Wrote 68 unittest tests, including API tests that run against a live server on a free port. "
@@ -350,7 +356,6 @@ class TestAnalysis(unittest.TestCase):
             "that plays the game in Node without a browser."
         )
         self.assertEqual(split_sentences(node_bullet), [node_bullet])
-
 
     def test_split_and_check_claim_sentence_first_clean_phrases(self):
         py_68 = "Ran 68 tests in 0.120s\n\nOK\n"
@@ -387,7 +392,6 @@ class TestAnalysis(unittest.TestCase):
         for part in room_parts:
             self.assertIn(part["resume_quote"], room_bullet)
 
-
     def test_check_duration_claim_contradicted_verified_and_unverifiable(self):
         sprint_bullet = (
             "Designed and built a Kanban style task board from scratch over three months, "
@@ -398,8 +402,8 @@ class TestAnalysis(unittest.TestCase):
         self.assertEqual(contradicted["claimed_days"], 90.0)
         self.assertEqual(contradicted["matched_phrase"], "over three months")
 
-        verified = check_duration_claim(sprint_bullet, git_span_days=63.0, commit_count=20)
-        self.assertEqual(verified["status"], "verified")
+        long_span = check_duration_claim(sprint_bullet, git_span_days=63.0, commit_count=20)
+        self.assertEqual(long_span["status"], "unverifiable")
 
         # Ambiguous gap (e.g., 10 days vs 90 claimed): stay unverifiable to avoid false accusations
         middle = check_duration_claim(sprint_bullet, git_span_days=10.0, commit_count=8)
@@ -422,12 +426,21 @@ class TestAnalysis(unittest.TestCase):
         self.assertEqual(parts[1]["status"], "unverifiable")
         self.assertNotIn("over three months", parts[1]["claim"])
         self.assertIn(parts[1]["resume_quote"], sprint_bullet)
+
     def test_check_bugfix_claim_single_and_multi_bug_commits(self):
         commits = [
             Commit("aaa1111", "dev@example.com", "2026-03-01T10:00:00+00:00", "add readme and usage examples", 20, ["README.md"]),
             Commit("9400b2b", "dev@example.com", "2026-03-02T10:00:00+00:00", "fix same-second event status ordering", 15, ["db.py"]),
             Commit("696ecc3", "dev@example.com", "2026-03-03T10:00:00+00:00", "fix single-digit hour parsing in csv", 12, ["parse.js"]),
-            Commit("4052e52", "dev@example.com", "2026-03-04T10:00:00+00:00", "wal: fix replay for long values and for a cut off last record", 280, ["wal.cpp"]),
+            Commit(
+                "4052e52",
+                "dev@example.com",
+                "2026-03-04T10:00:00+00:00",
+                "wal: fix replay for long values and for a cut off last record",
+                280,
+                ["wal.cpp"],
+                "replay overran a stack buffer when a value was longer than the buffer",
+            ),
             Commit("3822744", "dev@example.com", "2026-03-05T10:00:00+00:00", "fix lookup hang when tombstones fill hash table", 40, ["table.cpp"]),
             Commit("bbb2222", "dev@example.com", "2026-03-06T10:00:00+00:00", "refactor table resize helper", 18, ["table.cpp"]),
         ]
@@ -471,7 +484,6 @@ class TestAnalysis(unittest.TestCase):
         )
         self.assertEqual(non_bug["status"], "unverifiable")
 
-
     def test_split_and_check_claim_verifies_bugfix_sentence(self):
         commits = [
             Commit("9400b2b", "dev@example.com", "2026-03-02T10:00:00+00:00", "fix same-second event status ordering", 15, ["db.py"]),
@@ -487,6 +499,7 @@ class TestAnalysis(unittest.TestCase):
         self.assertEqual(parts[1]["status"], "unverifiable")
         self.assertEqual(parts[2]["status"], "verified")
         self.assertEqual(parts[2]["commit_hashes"], ["9400b2b"])
+
     def test_read_commits_body_and_bugfix_match_from_body(self):
         (Path(self.repo_dir) / "parse.js").write_text("function pad(h){return h;}\n", encoding="utf-8")
         self._git("add", "parse.js")
@@ -505,5 +518,55 @@ class TestAnalysis(unittest.TestCase):
         )
         self.assertEqual(result["status"], "verified")
         self.assertEqual(result["commit_hashes"], [commits[0].hash])
+
+    def test_scan_repo_technologies_separates_code_from_readme_only(self):
+        (Path(self.repo_dir) / "README.md").write_text(
+            "# Demo\nUses Redis caching, JWT auth, Docker, and Kubernetes.\n",
+            encoding="utf-8",
+        )
+        (Path(self.repo_dir) / "db.py").write_text(
+            "import sqlite3\nconn = sqlite3.connect(':memory:')\n",
+            encoding="utf-8",
+        )
+        self._git("add", "README.md", "db.py")
+        self._commit("add sqlite db and readme", "2026-06-01T11:00:00+05:30")
+
+        tech_scan = scan_repo_technologies(self.repo_dir)
+        self.assertIn("SQLite", tech_scan["code_techs"])
+        self.assertNotIn("Redis", tech_scan["code_techs"])
+        self.assertNotIn("JWT", tech_scan["code_techs"])
+        self.assertNotIn("Kubernetes", tech_scan["code_techs"])
+        self.assertIn("README.md", tech_scan["doc_techs"]["Redis"])
+        self.assertIn("README.md", tech_scan["doc_techs"]["JWT"])
+
+    def test_check_technology_claim_contradicts_missing_and_skips_present_or_negated(self):
+        tech_scan = {
+            "code_techs": {"SQLite": ["db.py"]},
+            "doc_techs": {"Redis": ["README.md"], "JWT": ["README.md"]},
+        }
+
+        missing_redis = check_technology_claim(
+            "Added a Redis caching layer for list and search requests.",
+            tech_scan,
+        )
+        self.assertEqual(missing_redis["status"], "contradicted")
+        self.assertEqual(missing_redis["missing_techs"], ["Redis"])
+        self.assertEqual(missing_redis["readme_only_techs"], ["Redis"])
+
+        present_sqlite = check_technology_claim(
+            "Designed the SQLite schema with a foreign key and a composite index.",
+            tech_scan,
+        )
+        self.assertEqual(present_sqlite["status"], "unverifiable")
+        self.assertEqual(present_sqlite["missing_techs"], [])
+
+        negated = check_technology_claim(
+            "Runs locally without Docker or Redis.",
+            tech_scan,
+        )
+        self.assertEqual(negated["status"], "unverifiable")
+        self.assertEqual(negated["missing_techs"], [])
+
+
 if __name__ == "__main__":
     unittest.main()
