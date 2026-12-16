@@ -1,8 +1,0 @@
-FROM ai-interviewer:gpu-base
-
-ENV AI_INTERVIEWER_MODEL=/app/models/qwen2.5-3b-instruct-q4_k_m.gguf
-
-WORKDIR /app
-COPY src/ /app/src/
-
-ENTRYPOINT ["python3", "-u", "-m", "src.main"]

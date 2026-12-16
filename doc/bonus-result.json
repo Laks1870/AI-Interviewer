@@ -1,0 +1,170 @@
+{
+  "jd": {
+    "verdict": "ok",
+    "reason": "Extracted 4 must-have and 3 good-to-have requirement(s).",
+    "must_have": [
+      "Must have 3+ years of Python experience.",
+      "Must have strong experience with FastAPI or Flask for REST APIs.",
+      "Must have PostgreSQL experience.",
+      "Must have Docker experience for deployment."
+    ],
+    "good_to_have": [
+      "Nice to have Redis caching experience.",
+      "Nice to have Kubernetes experience.",
+      "Nice to have experience with CI/CD pipelines."
+    ],
+    "must_have_capabilities": [
+      "Python",
+      "REST APIs",
+      "PostgreSQL",
+      "Docker"
+    ],
+    "good_to_have_capabilities": [
+      "Redis",
+      "Kubernetes"
+    ]
+  },
+  "candidates": [
+    {
+      "github": "shridarpatil",
+      "profile": "https://github.com/shridarpatil",
+      "repo": "https://github.com/shridarpatil/frappe_whatsapp",
+      "description": "WhatsApp cloud  integration for frappe",
+      "primary_language": "Python",
+      "language_matches_primary": true,
+      "stars": 500,
+      "pushed_at": "2026-08-04T12:27:02Z",
+      "matched_capabilities": [
+        "Python",
+        "REST APIs",
+        "Docker"
+      ],
+      "must_have_count": 4,
+      "min_needed": 2,
+      "verified_caps": [
+        "CLI",
+        "Data Storage",
+        "Docker",
+        "JavaScript/TypeScript",
+        "Programming",
+        "Python",
+        "REST APIs",
+        "Redis",
+        "SQL",
+        "Testing",
+        "Version Control"
+      ],
+      "owner_commits": 30,
+      "commit_count": 15,
+      "reason": "Verified 3/4 must-have capabilities in committed code (Python, REST APIs, Docker); primary language Python; 30 owner-authored commit(s); profile https://github.com/shridarpatil."
+    },
+    {
+      "github": "Druthulu",
+      "profile": "https://github.com/Druthulu",
+      "repo": "https://github.com/Druthulu/ProjectArchitect",
+      "description": "Claude Code workflow and idea->roadmap->complete project workflow",
+      "primary_language": "Python",
+      "language_matches_primary": true,
+      "stars": 500,
+      "pushed_at": "2026-12-15T07:22:06Z",
+      "matched_capabilities": [
+        "Python",
+        "REST APIs",
+        "Docker"
+      ],
+      "must_have_count": 4,
+      "min_needed": 2,
+      "verified_caps": [
+        "Data Storage",
+        "Docker",
+        "HTML/CSS",
+        "JavaScript/TypeScript",
+        "Kubernetes",
+        "Linux/Build",
+        "Programming",
+        "Python",
+        "REST APIs",
+        "SQL",
+        "Testing",
+        "Version Control"
+      ],
+      "owner_commits": 13,
+      "commit_count": 15,
+      "reason": "Verified 3/4 must-have capabilities in committed code (Python, REST APIs, Docker); primary language Python; 13 owner-authored commit(s); profile https://github.com/Druthulu."
+    },
+    {
+      "github": "alexgolec",
+      "profile": "https://github.com/alexgolec",
+      "repo": "https://github.com/alexgolec/schwab-py",
+      "description": "Unofficial API wrapper for the Schwab HTTP API ",
+      "primary_language": "Python",
+      "language_matches_primary": true,
+      "stars": 500,
+      "pushed_at": "2026-12-07T05:17:40Z",
+      "matched_capabilities": [
+        "Python",
+        "REST APIs"
+      ],
+      "must_have_count": 4,
+      "min_needed": 2,
+      "verified_caps": [
+        "C/C++",
+        "CLI",
+        "Data Storage",
+        "Linux/Build",
+        "Programming",
+        "Python",
+        "REST APIs",
+        "SQL",
+        "Testing",
+        "Version Control"
+      ],
+      "owner_commits": 30,
+      "commit_count": 15,
+      "reason": "Verified 2/4 must-have capabilities in committed code (Python, REST APIs); primary language Python; 30 owner-authored commit(s); profile https://github.com/alexgolec."
+    },
+    {
+      "github": "brycedrennan",
+      "profile": "https://github.com/brycedrennan",
+      "repo": "https://github.com/brycedrennan/eulerian-magnification",
+      "description": "A tool to discover hidden variation in video.",
+      "primary_language": "Python",
+      "language_matches_primary": true,
+      "stars": 500,
+      "pushed_at": "2026-12-08T17:52:31Z",
+      "matched_capabilities": [
+        "Python",
+        "REST APIs"
+      ],
+      "must_have_count": 4,
+      "min_needed": 2,
+      "verified_caps": [
+        "C/C++",
+        "CLI",
+        "Data Storage",
+        "Linux/Build",
+        "Programming",
+        "Python",
+        "REST APIs",
+        "SQL",
+        "Testing",
+        "Version Control"
+      ],
+      "owner_commits": 16,
+      "commit_count": 18,
+      "reason": "Verified 2/4 must-have capabilities in committed code (Python, REST APIs); primary language Python; 16 owner-authored commit(s); profile https://github.com/brycedrennan."
+    }
+  ],
+  "searched": 36,
+  "verification_summary": {
+    "searched": 36,
+    "attempted": 10,
+    "verified": 4,
+    "rejected": 6,
+    "rejection_reasons": {
+      "repo_too_large": 2,
+      "clone_failed": 2,
+      "below_threshold": 2
+    }
+  }
+}

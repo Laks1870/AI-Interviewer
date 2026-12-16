@@ -15,7 +15,11 @@ import traceback
 try:
     from src.analysis import (
         analyze_repo,
+        check_claim_authorship_blame,
+        compute_file_blame_ownership,
         detect_repo_capabilities,
+        extract_code_symbols,
+        gate_answer_signal,
         scan_commits_for_injection,
         scan_files_for_injection,
         scan_repo_technologies,
@@ -28,7 +32,11 @@ except ModuleNotFoundError as exc:
         raise
     from analysis import (
         analyze_repo,
+        check_claim_authorship_blame,
+        compute_file_blame_ownership,
         detect_repo_capabilities,
+        extract_code_symbols,
+        gate_answer_signal,
         scan_commits_for_injection,
         scan_files_for_injection,
         scan_repo_technologies,
@@ -38,7 +46,6 @@ except ModuleNotFoundError as exc:
     from llm import LocalLLM
 
 QUESTION_LIMIT = 10
-AI_ONLY_QUESTIONS = 5
 VALID_AREAS = ("ownership", "understanding", "design_reasoning", "job_fit")
 REPO_EVIDENCE_TYPES = ("commit", "code", "build")
 
@@ -66,15 +73,20 @@ QUESTIONS = (
 )
 
 PLAN = (
-    ("ownership", "Probe contradicted resume claims and largest commits against git history."),
-    ("understanding", "Verify how each project works internally from architecture to code paths."),
-    ("design_reasoning", "Evaluate trade-offs, testing strategy, and scaling limits."),
+    ("ownership", "Probe contradicted claims, git blame authorship share, failing builds, and fix/revert commits."),
+    ("understanding", "Verify how each project works internally using concrete committed source files and symbols."),
+    ("design_reasoning", "Evaluate trade-offs, testing strategy, failure modes, and scaling limits."),
     ("job_fit", "Map verified code/config capabilities and answers directly to job requirements."),
 )
 
 BULLET = re.compile(r"[-*\u2022][ \t]+(\S.*)")
 HEADING = re.compile(r"(#+)[ \t]+(\S.*)")
 TITLE_END = re.compile(r"\s+[-|\u2013\u2014]+(?:\s+|$)")
+
+_SOURCE_EXTS = (
+    ".py", ".js", ".ts", ".jsx", ".tsx", ".java", ".c", ".cc", ".cpp",
+    ".cxx", ".h", ".hpp", ".go", ".rs", ".sql", ".sh", ".html", ".css",
+)
 
 
 def read_text(path):
@@ -90,6 +102,10 @@ def read_optional_text(path):
 
 def has_text(value):
     return re.search(r"\S", value) is not None
+
+
+def one_line(text):
+    return " ".join(str(text or "").strip().split())
 
 
 def dedup_evidence(items):
@@ -110,9 +126,28 @@ def git(repo_path, *args):
     return done.stdout
 
 
-def regular_files(repo_path):
+def resolve_ref(repo_path):
+    """Return (ref, head_sha, commit_count) for the default branch, or ('HEAD', '', 0) if empty."""
+    for candidate in ("main", "master", "HEAD"):
+        try:
+            sha = git(repo_path, "rev-parse", "--verify", candidate + "^{commit}").decode("ascii").strip()
+        except RuntimeError:
+            continue
+        try:
+            count = int(git(repo_path, "rev-list", "--count", candidate).decode("ascii").strip())
+        except (RuntimeError, ValueError):
+            count = 0
+        return candidate, sha, count
+    return "HEAD", "", 0
+
+
+def regular_files(repo_path, ref="HEAD"):
     paths = []
-    for entry in git(repo_path, "ls-tree", "-r", "-z", "main").split(b"\0"):
+    try:
+        raw = git(repo_path, "ls-tree", "-r", "-z", ref)
+    except RuntimeError:
+        return []
+    for entry in raw.split(b"\0"):
         meta, _tab, name = entry.partition(b"\t")
         if meta.split(b" ")[0] in (b"100644", b"100755"):
             try:
@@ -183,10 +218,6 @@ def first_words(answer, count=8):
     words = [word for word in re.split(r"[ \t\r\n]+", answer) if word]
     quote = " ".join(words[:count])
     return len(words), (quote if has_text(quote) else None)
-_SOURCE_EXTS = (
-    ".py", ".js", ".ts", ".jsx", ".tsx", ".java", ".c", ".cc", ".cpp",
-    ".cxx", ".h", ".hpp", ".go", ".rs", ".sql", ".sh", ".html", ".css",
-)
 
 
 def select_source_files(paths, limit=12):
@@ -209,12 +240,128 @@ def select_source_files(paths, limit=12):
             other.append(p)
     return (core + tests + other)[:limit]
 
-def build_probe_queue(name, resume_claims_raw, claim_entries, statements, paths, relevance, default_evidence):
-    """Build distinct, non-trivia probes with clean separation of resume claim vs. repo finding."""
-    queue = []
 
-    # 1. Highest priority: each contradicted resume claim gets a dedicated probe
-    # 1. Highest priority: each contradicted resume claim gets a dedicated probe
+def infer_area_from_question(question):
+    """Infer the target skill area for a custom interviewer question."""
+    q = question.lower()
+    if re.search(r"\b(?:trade[- ]?off|why did you choose|scale|10x|break first|change|alternative|redesign|edge case|concurren|crash)\b", q):
+        return "design_reasoning"
+    if re.search(r"\b(?:wrote|author|commit|bug you fixed|hardest bug|longest|refactor|redis|jwt|kubernetes|timeline|your part|yourself)\b", q):
+        return "ownership"
+    if re.search(r"\b(?:job|requirement|role|production|sql|docker|postgres)\b", q):
+        return "job_fit"
+    return "understanding"
+
+
+def format_symbol_summary(symbols, max_items=8):
+    parts = []
+    for item in symbols[:max_items]:
+        parts.append("%s:%s" % (item["path"], item["symbol"]))
+    return ", ".join(parts)
+
+
+def _commit_field(commit, name, default=None):
+    if isinstance(commit, dict):
+        return commit.get(name, default)
+    return getattr(commit, name, default)
+
+
+def _find_history_fix_commit(commits, matched_email):
+    """Pick the most informative bug-fix or revert commit authored by the candidate."""
+    if not commits:
+        return None
+    cand_low = matched_email.lower() if matched_email else None
+    preferred_code = []
+    preferred_any = []
+    fallback = []
+    for c in commits:
+        subj = (_commit_field(c, "subject", "") or "").strip()
+        body = (_commit_field(c, "body", "") or "").strip()
+        if not subj:
+            continue
+        combined = f"{subj}\n{body}"
+        is_fix_or_revert = bool(_commit_field(c, "is_bugfix", False)) or bool(
+            re.search(r"\b(?:fix|fixed|fixes|revert|reverted|bug|hang|overflow|race|double|crash)\b", combined, re.I)
+        )
+        if not is_fix_or_revert:
+            continue
+        files = _commit_field(c, "files", []) or []
+        has_code_file = any(not f.lower().endswith((".md", ".rst", ".txt")) for f in files)
+        author_mail = (_commit_field(c, "author_email", "") or "").lower()
+        if cand_low and author_mail == cand_low:
+            if has_code_file:
+                preferred_code.append(c)
+            else:
+                preferred_any.append(c)
+        elif not cand_low:
+            fallback.append(c)
+    pool = preferred_code or preferred_any or fallback
+    return pool[0] if pool else None
+
+
+def _fallback_probe_question(project, probe):
+    ptype = probe.get("probe_type", "understanding")
+    pname = project["name"] if project else "your project"
+    claim = one_line(probe.get("resume_claim", ""))[:160]
+    finding = one_line(probe.get("repo_finding", ""))[:220]
+    if ptype == "contradicted_claim":
+        q = f'Your resume says "{claim}", but committed code on main does not show it. Which file implements it, or why is it absent?'
+        r = "Probe contradicted resume claim against committed code."
+    elif ptype == "contradicted_timeline":
+        q = f'Your resume says "{claim}", but the git history is much shorter. Why does the commit history not match?'
+        r = "Probe contradicted development timeline against git span."
+    elif ptype == "blame_contradiction":
+        q = f'Git blame shows teammates wrote most of the lines for "{claim}". What did you write yourself?'
+        r = "Probe low git blame authorship share on the claimed area."
+    elif ptype == "build_failure":
+        q = "The build failed. What causes the failure, and how do you build and verify the project locally?"
+        r = "Probe failing build status from the build log."
+    elif ptype == "history_fix":
+        q = f"Your commit changed files for: {finding}. What was the root cause and how did you fix it?"
+        r = "Probe a real bug-fix commit from git history."
+    elif ptype == "ownership":
+        q = f"Your largest commit in {pname} was: {finding}. Why did you make that change?"
+        r = "Probe ownership of the largest commit."
+    elif ptype == "design_reasoning":
+        q = f"In {pname}, what design trade-off did you make, and what would break first at 10x load?"
+        r = "Assess design trade-offs and scaling limits."
+    elif ptype == "job_fit":
+        q = f"Which job requirement does {pname} best demonstrate, and where in the code?"
+        r = "Link verified code capabilities to the job description."
+    else:
+        q = f"In {pname}, what happens step by step when it runs? Name key files or functions."
+        r = "Verify how the project works internally using committed code."
+    return q, r
+
+
+def build_probe_queue(
+    name,
+    repo_name,
+    resume_claims_raw,
+    claim_entries,
+    statements,
+    commits_list,
+    matched_email,
+    paths,
+    symbols,
+    build_status,
+    relevance,
+    default_evidence,
+):
+    """Build distinct, code- and history-grounded probes separating resume claims from repo findings."""
+    queue = []
+    symbol_ev = [
+        {
+            "type": "code",
+            "repo": repo_name,
+            "path": s["path"],
+            "start_line": s["line"],
+            "end_line": s["line"],
+        }
+        for s in symbols[:2]
+    ]
+    code_or_commit_ev = symbol_ev or default_evidence[:1]
+
     for entry in claim_entries:
         if entry["status"] == "contradicted":
             raw_claim = entry["claim"]
@@ -226,36 +373,72 @@ def build_probe_queue(name, resume_claims_raw, claim_entries, statements, paths,
                 finding_part = finding_part[:-1]
             else:
                 claim_part = raw_claim
-                finding_part = "Contradicted by repository history or code scan on main."
-            is_timeline = (
-                "git history spans" in raw_claim.lower()
-                or "development timeline" in raw_claim.lower()
-            )
+                finding_part = "Contradicted by repository history, git blame, or code scan on main."
+            lower_raw = raw_claim.lower()
+            if "git blame shows" in lower_raw:
+                ptype = "blame_contradiction"
+            elif "git history spans" in lower_raw or "development timeline" in lower_raw:
+                ptype = "contradicted_timeline"
+            else:
+                ptype = "contradicted_claim"
             repo_ev = [e for e in entry["evidence"] if e.get("type") in REPO_EVIDENCE_TYPES]
             queue.append({
                 "area": "ownership",
-                "probe_type": "contradicted_timeline" if is_timeline else "contradicted_claim",
+                "probe_type": ptype,
                 "resume_claim": claim_part,
                 "repo_finding": finding_part,
                 "evidence": repo_ev or default_evidence[:1],
+                "priority": 0,
             })
 
-    # 2. Core understanding probe (architecture & behavior — never raw file/test counts)
-    # 2. Core understanding probe (sample real source files, never dotfiles/licenses)
+    build_stmt = next((s for s in statements if s["text"].startswith("The build command")), None)
+    if build_status == "failure" and build_stmt is not None:
+        queue.append({
+            "area": "ownership",
+            "probe_type": "build_failure",
+            "resume_claim": " ".join(resume_claims_raw[:2]) if resume_claims_raw else f"Built {name}.",
+            "repo_finding": build_stmt["text"],
+            "evidence": build_stmt["evidence"],
+            "priority": 1,
+        })
+
     desc_claim = " ".join(resume_claims_raw[:2]) if resume_claims_raw else f"Built {name}."
     key_files = select_source_files(paths, limit=12)
+    sym_text = format_symbol_summary(symbols, max_items=8)
+    repo_ctx = (
+        f"Sample committed source files (out of {len(paths)} total files on main): "
+        f"{', '.join(key_files) or 'none'}."
+    )
+    if sym_text:
+        repo_ctx += f" Key code symbols: {sym_text}."
     queue.append({
         "area": "understanding",
         "probe_type": "understanding",
         "resume_claim": desc_claim,
-        "repo_finding": (
-            f"Sample committed source files (out of {len(paths)} total files on main): "
-            f"{', '.join(key_files) or 'none'}."
-        ),
-        "evidence": default_evidence[:1],
+        "repo_finding": repo_ctx,
+        "evidence": code_or_commit_ev,
+        "priority": 2,
     })
 
-   # 3. Ownership probe on largest commit (describe the change without exposing raw hex SHA to 3B)
+    fix_commit = _find_history_fix_commit(commits_list, matched_email)
+    fix_hash = _commit_field(fix_commit, "hash") if fix_commit is not None else None
+    if fix_commit is not None and fix_hash:
+        fix_files_list = _commit_field(fix_commit, "files", []) or []
+        fix_files = ", ".join(fix_files_list[:4]) or "repository files"
+        fix_subj = _commit_field(fix_commit, "subject", "") or ""
+        fix_ev = [{"type": "commit", "repo": repo_name, "commit": fix_hash}]
+        queue.append({
+            "area": "ownership",
+            "probe_type": "history_fix",
+            "resume_claim": f"Candidate authored bug fix/revert in {name}.",
+            "repo_finding": (
+                f"Candidate commit in {name} fixed/reverted: '{fix_subj}' "
+                f"(touched {fix_files})."
+            ),
+            "evidence": fix_ev,
+            "priority": 3,
+        })
+
     for stmt in statements:
         if stmt["text"].startswith("Largest commit"):
             subject = stmt["text"].split(" - ", 1)[1] if " - " in stmt["text"] else stmt["text"]
@@ -265,26 +448,30 @@ def build_probe_queue(name, resume_claims_raw, claim_entries, statements, paths,
                 "resume_claim": f"Candidate lists {name} as their own project.",
                 "repo_finding": f"Largest commit in {name} focused on: {subject}",
                 "evidence": stmt["evidence"],
+                "priority": 4,
             })
             break
-    # 4. Design reasoning & testing probe
-    build_stmt = next((s for s in statements if s["text"].startswith("The build command")), None)
+
+    design_ctx = repo_ctx
+    if build_stmt is not None:
+        design_ctx = f"{build_stmt['text']} {repo_ctx}"
     queue.append({
         "area": "design_reasoning",
         "probe_type": "design_reasoning",
         "resume_claim": desc_claim,
-        "repo_finding": build_stmt["text"] if build_stmt else f"Source files: {', '.join(key_files[:4])}.",
-        "evidence": build_stmt["evidence"] if build_stmt else default_evidence[:1],
+        "repo_finding": design_ctx,
+        "evidence": dedup_evidence((build_stmt["evidence"] if build_stmt else []) + code_or_commit_ev)[:2],
+        "priority": 5,
     })
 
-    # 5. Job-fit probe
     matched = ", ".join(relevance.get("matched_labels", [])) or "core language/tooling"
     queue.append({
         "area": "job_fit",
         "probe_type": "job_fit",
         "resume_claim": f"Applying for role requiring {matched}.",
-        "repo_finding": relevance.get("summary", f"Project {name} analyzed on main."),
-        "evidence": default_evidence[:1],
+        "repo_finding": f"{relevance.get('summary', '')} {repo_ctx}".strip(),
+        "evidence": code_or_commit_ev,
+        "priority": 6,
     })
 
     return queue
@@ -301,8 +488,13 @@ class MinimalCopilot(object):
         self.turns = []
         self.question = ""
         self.asked_questions = []
+        self.last_suggested_question = None
         self.last_suggested_project = None
         self.last_suggested_probe = None
+        self.active_project = None
+        self.active_probe = None
+        self.pending_followup = None
+        self.last_was_followup = False
 
     def start(self, resume, repos, job_description, build_results, mode):
         self.mode = mode
@@ -318,8 +510,13 @@ class MinimalCopilot(object):
         self.turns = []
         self.question = ""
         self.asked_questions = []
+        self.last_suggested_question = None
         self.last_suggested_project = None
         self.last_suggested_probe = None
+        self.active_project = None
+        self.active_probe = None
+        self.pending_followup = None
+        self.last_was_followup = False
 
         staged = []
 
@@ -328,13 +525,13 @@ class MinimalCopilot(object):
             while any(name == item["internal"]["name"] for item in staged):
                 name = "%s (%s)" % (name, repo["name"])
 
-            paths = regular_files(repo["path"])
-            head = git(repo["path"], "rev-parse", "main").decode("ascii").strip()
-            commits = int(git(repo["path"], "rev-list", "--count", "main").decode("ascii"))
-            commit_evidence = {"type": "commit", "repo": repo["name"], "commit": head}
-            evidence = [commit_evidence]
+            ref, head, commits = resolve_ref(repo["path"])
+            paths = regular_files(repo["path"], ref)
+            commit_evidence = {"type": "commit", "repo": repo["name"], "commit": head} if head else None
+            evidence = [commit_evidence] if commit_evidence else []
+            span_ev = [commit_evidence] if commit_evidence else []
 
-            repo_summary = analyze_repo(repo["path"], resume_text, ref="main")
+            repo_summary = analyze_repo(repo["path"], resume_text, ref=ref)
             authors = repo_summary["authors"]
             big = repo_summary["biggest_commit"]
             matched_email = repo_summary["matched_email"]
@@ -343,16 +540,16 @@ class MinimalCopilot(object):
                 first_day = repo_summary["first_date"][:10]
                 last_day = repo_summary["last_date"][:10]
                 span_text = (
-                    "The branch main has %d commit(s) spanning %.1f day(s) (%s to %s). "
+                    "The branch %s has %d commit(s) spanning %.1f day(s) (%s to %s). "
                     "The latest commit is %s."
-                    % (repo_summary["commit_count"], repo_summary["span_days"], first_day, last_day, head[:10])
+                    % (ref, repo_summary["commit_count"], repo_summary["span_days"], first_day, last_day, head[:10])
                 )
             else:
-                span_text = "The branch main has 0 commits."
+                span_text = "The branch %s has 0 commits." % ref
 
             statements = [{
                 "text": span_text,
-                "evidence": [commit_evidence],
+                "evidence": span_ev,
             }]
 
             author_parts = [
@@ -361,7 +558,7 @@ class MinimalCopilot(object):
             ]
             statements.append({
                 "text": "Commit authors (%d): %s." % (len(authors), ", ".join(author_parts) or "none"),
-                "evidence": [commit_evidence],
+                "evidence": span_ev,
             })
 
             if big["biggest_hash"] is not None:
@@ -387,17 +584,33 @@ class MinimalCopilot(object):
                     "evidence": [big_evidence],
                 })
 
+            blame_report = compute_file_blame_ownership(repo["path"], paths, matched_email, ref=ref)
+            overall_blame_share = blame_report.get("overall_share")
+
             if matched_email is not None:
-                match_text = "Candidate handle matched commit author email %s from resume URLs." % matched_email
+                if len(authors) > 1 and overall_blame_share is not None:
+                    match_text = (
+                        "Candidate handle matched commit author email %s from resume URLs; "
+                        "git blame attributes %.1f%% of non-doc code lines (%d/%d) to this author across %d contributors."
+                        % (
+                            matched_email,
+                            overall_blame_share * 100.0,
+                            blame_report["candidate_lines"],
+                            blame_report["total_lines"],
+                            len(authors),
+                        )
+                    )
+                else:
+                    match_text = "Candidate handle matched commit author email %s from resume URLs." % matched_email
             else:
                 match_text = "No unique commit author email matched a handle in the resume URLs."
             statements.append({
                 "text": match_text,
-                "evidence": [commit_evidence],
+                "evidence": span_ev,
             })
 
             injected_commits = scan_commits_for_injection(repo_summary["commits"])
-            injected_lines = scan_files_for_injection(repo["path"], "main")
+            injected_lines = scan_files_for_injection(repo["path"], ref)
             if injected_commits or injected_lines:
                 flag_evidence = [
                     {"type": "commit", "repo": repo["name"], "commit": h["commit"]}
@@ -455,7 +668,8 @@ class MinimalCopilot(object):
                     "commit": repo_summary["last_hash"],
                 })
 
-            tech_scan = scan_repo_technologies(repo["path"], "main")
+            tech_scan = scan_repo_technologies(repo["path"], ref)
+            symbols = extract_code_symbols(repo["path"], paths, ref=ref)
 
             claim_entries = []
             resume_claims_raw = []
@@ -469,9 +683,11 @@ class MinimalCopilot(object):
                     commit_count=repo_summary["commit_count"],
                     commits=repo_summary["commits"],
                     candidate_email=matched_email,
-                    authorship_required=True,
+                    authorship_required=(len(authors) >= 2),
                     tech_scan=tech_scan,
                 ):
+                    status = item["status"]
+                    display_claim = item["claim"]
                     claim_evidence = [{"type": "resume", "quote": item["resume_quote"]}]
                     if item["build_quote"] is not None:
                         claim_evidence.append({
@@ -481,7 +697,7 @@ class MinimalCopilot(object):
                         })
                     if item.get("uses_git_evidence"):
                         claim_evidence.extend(git_span_evidence)
-                    if item.get("uses_head_evidence"):
+                    if item.get("uses_head_evidence") and commit_evidence:
                         claim_evidence.append(commit_evidence)
                     for commit_hash in item.get("commit_hashes", []):
                         claim_evidence.append({
@@ -489,16 +705,42 @@ class MinimalCopilot(object):
                             "repo": repo["name"],
                             "commit": commit_hash,
                         })
+
+                    if status == "unverifiable" and len(authors) >= 2:
+                        blame_res = check_claim_authorship_blame(
+                            display_claim, blame_report, author_count=len(authors)
+                        )
+                        if blame_res is not None:
+                            status = blame_res["status"]
+                            display_claim = "%s [%s]" % (display_claim, blame_res["note"])
+                            for bpath in blame_res["files"]:
+                                claim_evidence.append({
+                                    "type": "code",
+                                    "repo": repo["name"],
+                                    "path": bpath,
+                                    "start_line": 1,
+                                    "end_line": 1,
+                                })
+                            if commit_evidence:
+                                claim_evidence.append(commit_evidence)
+
                     claim_entries.append({
-                        "claim": item["claim"],
-                        "status": item["status"],
-                        "evidence": claim_evidence,
+                        "claim": display_claim,
+                        "status": status,
+                        "evidence": dedup_evidence(claim_evidence),
                     })
 
             contradicted_count = sum(1 for c in claim_entries if c["status"] == "contradicted")
             verified_count = sum(1 for c in claim_entries if c["status"] == "verified")
             capabilities = detect_repo_capabilities(
-                repo["path"], repo["name"], paths, tech_scan, build_status, head, ref="main"
+                repo["path"],
+                repo["name"],
+                paths,
+                tech_scan,
+                build_status,
+                head,
+                ref=ref,
+                commit_count=repo_summary["commit_count"],
             )
             relevance = score_project_job_relevance(
                 capabilities, req_texts, build_status, contradicted_count
@@ -509,20 +751,57 @@ class MinimalCopilot(object):
                 % (repo["name"], len(paths), repo_summary["commit_count"], len(authors), repo_summary["span_days"])
             )
             probe_queue = build_probe_queue(
-                name, resume_claims_raw, claim_entries, statements, paths, relevance, evidence
+                name,
+                repo["name"],
+                resume_claims_raw,
+                claim_entries,
+                statements,
+                repo_summary["commits"],
+                matched_email,
+                paths,
+                symbols,
+                build_status,
+                relevance,
+                evidence,
+            )
+            key_files = select_source_files(paths, limit=12)
+            sym_text = format_symbol_summary(symbols, max_items=8)
+            repo_context = (
+                f"Sample source files ({len(paths)} total on main): {', '.join(key_files) or 'none'}."
+                + (f" Key symbols: {sym_text}." if sym_text else "")
+            )
+
+            timeline_contradiction_detail = next(
+                (
+                    c["claim"]
+                    for c in claim_entries
+                    if c["status"] == "contradicted"
+                    and ("git history spans" in c["claim"] or "Development timeline" in c["claim"])
+                ),
+                None,
             )
 
             internal = {
                 "name": name,
                 "repo": repo["name"],
                 "commits": commits,
+                "author_count": len(authors),
+                "overall_blame_share": overall_blame_share,
                 "span_days": repo_summary["span_days"],
                 "biggest_share": big["biggest_share"],
+                "total_lines_changed": big["total_lines_changed"],
+                "has_timeline_contradiction": timeline_contradiction_detail is not None,
                 "build_status": build_status,
                 "contradicted_claims_count": contradicted_count,
                 "verified_claims_count": verified_count,
                 "matched_email": matched_email,
                 "evidence": evidence,
+                "paths": paths,
+                "symbols": symbols,
+                "tech_scan": tech_scan,
+                "blame_report": blame_report,
+                "resume_summary": " ".join(resume_claims_raw[:3]) if resume_claims_raw else overview,
+                "repo_context": repo_context,
                 "relevance": relevance,
                 "probe_queue": probe_queue,
                 "probe_index": 0,
@@ -543,7 +822,6 @@ class MinimalCopilot(object):
                 "brief": brief_item,
             })
 
-        # Task 5: rank projects by verified code/config job relevance (deterministic tie-break)
         staged.sort(key=lambda item: (-item["score"], item["orig_idx"]))
         self.projects = [item["internal"] for item in staged]
         brief_projects = [item["brief"] for item in staged]
@@ -551,41 +829,202 @@ class MinimalCopilot(object):
         order_names = ", ".join(p["name"] for p in brief_projects) or "none"
         return {
             "summary": (
-                "Analyzed %d project(s) from git history on main, committed code/config, and build logs. "
-                "Checked test counts, duration, bug-fix commits, technology presence, and prompt-injection patterns. "
-                "Projects are ranked by verified job relevance: %s."
+                "Analyzed %d project(s) from git history on main, committed code/config, git blame authorship, "
+                "and build logs. Projects are ranked by verified job relevance: %s."
                 % (len(brief_projects), order_names)
             ),
             "projects": brief_projects,
             "plan": [{"area": area, "focus": focus} for area, focus in PLAN],
         }
 
+    def _project_verdict(self, project):
+        p_turns = [t for t in self.turns if t["project_repo"] == project["repo"] and t["quote"] is not None]
+        v_turns = [t for t in p_turns if t["signal"] == "verified"]
+        c_turns = [t for t in p_turns if t["signal"] == "contradicted"]
+        c_claim_turns = [
+            t for t in c_turns
+            if t.get("probe_type") in ("contradicted_claim", "contradicted_timeline", "blame_contradiction")
+        ]
+        v_ownership = [t for t in v_turns if t["area"] == "ownership" and t["depth_level"] >= 1]
+        max_depth = max((t["depth_level"] for t in v_turns), default=0)
+
+        if not p_turns:
+            return "Inconclusive"
+        if (len(c_turns) >= 2 and len(v_turns) == 0) or (
+            len(c_claim_turns) >= 1 and len(v_turns) == 0 and project["contradicted_claims_count"] >= 1
+        ):
+            return "Not Author"
+        if v_ownership and len(v_turns) >= 1 and len(c_turns) == 0 and max_depth >= 2:
+            return "Author"
+        if v_ownership and len(v_turns) >= 2 and len(c_turns) == 0:
+            return "Author"
+        return "Inconclusive"
+
+    def _should_stop_ai_only(self):
+        """Evidence-driven stopping rule for AI-only mode within the 10-question limit."""
+        asked_count = len(self.turns)
+        if asked_count >= QUESTION_LIMIT:
+            return True, "The limit of %d questions is reached." % QUESTION_LIMIT
+        if not self.projects:
+            if asked_count >= 4:
+                return True, "AI-only mode: no repositories to probe further."
+            return False, None
+
+        unvisited = [
+            p for p in self.projects
+            if not any(t["project_repo"] == p["repo"] for t in self.turns)
+        ]
+        if unvisited:
+            return False, None
+
+        for p in self.projects:
+            if p["contradicted_claims_count"] > 0 and p["probe_index"] == 0:
+                return False, None
+
+        verdicts = [self._project_verdict(p) for p in self.projects]
+        verified_areas = {
+            t["area"] for t in self.turns
+            if t["signal"] == "verified" and t["depth_level"] >= 1
+        }
+        all_decided = all(v != "Inconclusive" for v in verdicts)
+
+        if all_decided:
+            if "Author" not in verdicts and asked_count >= max(3, len(self.projects)):
+                return True, "AI-only mode: sufficient contradictory evidence collected across projects."
+            if len(verified_areas) >= 3 or (len(verified_areas) >= 2 and asked_count >= max(4, len(self.projects) + 2)):
+                return True, "AI-only mode: all projects decided and core skill areas verified."
+
+        if asked_count >= max(5, 2 * len(self.projects)):
+            recent = self.turns[-3:]
+            if len(recent) == 3 and all(t["signal"] == "unclear" for t in recent):
+                return True, "AI-only mode: stopping after %d turns due to repeated unclear responses." % asked_count
+
+        if asked_count >= 6 and all(p["probe_index"] >= 3 for p in self.projects):
+            return True, "AI-only mode: core interview plan completed across all projects."
+
+        return False, None
+
+    def _select_next_project_and_probe(self, turn_number):
+        """Pick the highest-value project and next unprobed item, skipping already-verified redundant areas."""
+        for project in self.projects:
+            if not any(t["project_repo"] == project["repo"] for t in self.turns):
+                queue = project["probe_queue"]
+                return project, queue[project["probe_index"] % len(queue)]
+
+        for project in self.projects:
+            queue = project["probe_queue"]
+            if project["probe_index"] < len(queue):
+                next_probe = queue[project["probe_index"]]
+                if next_probe.get("priority", 99) <= 1:
+                    return project, next_probe
+
+        best_choice = None
+        for idx, project in enumerate(self.projects):
+            queue = project["probe_queue"]
+            p_turns = [t for t in self.turns if t["project_repo"] == project["repo"]]
+            verified_areas = {
+                t["area"] for t in p_turns if t["signal"] == "verified" and t["depth_level"] >= 2
+            }
+            probe_idx = project["probe_index"]
+            while probe_idx < len(queue):
+                cand_probe = queue[probe_idx]
+                if cand_probe.get("priority", 99) >= 2 and cand_probe["area"] in verified_areas:
+                    probe_idx += 1
+                    continue
+                break
+            if probe_idx < len(queue):
+                project["probe_index"] = probe_idx
+                key = (len(p_turns), queue[probe_idx].get("priority", 99), idx)
+                if best_choice is None or key < best_choice[0]:
+                    best_choice = (key, project, queue[probe_idx])
+
+        if best_choice is not None:
+            return best_choice[1], best_choice[2]
+
+        project = self.projects[(turn_number - 1) % len(self.projects)]
+        queue = project["probe_queue"]
+        return project, queue[project["probe_index"] % len(queue)]
+
+    def _prior_project_context(self, project):
+        p_turns = [t for t in self.turns if t["project_repo"] == project["repo"]]
+        if not p_turns:
+            return ""
+        snippets = [
+            "Turn %d [%s=%s]: %s" % (t["turn"], t["area"], t["signal"], t["assessment"][:120])
+            for t in p_turns[-2:]
+        ]
+        return " | ".join(snippets)
+
+    def _infer_project_for_custom_question(self, question):
+        q_low = question.lower()
+        best = None
+        for idx, project in enumerate(self.projects):
+            score = 0
+            if project["name"].lower() in q_low:
+                score += 10
+            if project["repo"].lower() in q_low:
+                score += 10
+            for p in project["paths"]:
+                base = os.path.basename(p).lower()
+                if len(base) >= 5 and base in q_low:
+                    score += 4
+            for sym in project["symbols"]:
+                if len(sym["symbol"]) >= 5 and sym["symbol"].lower() in q_low:
+                    score += 3
+            if score > 0 and (best is None or score > best[0]):
+                best = (score, idx, project)
+        if best is not None:
+            return best[2]
+        return self.last_suggested_project or (self.projects[0] if self.projects else None)
+
     def suggest(self):
         number = len(self.turns) + 1
         if number > QUESTION_LIMIT:
             return {"question": None, "reason": "The limit of %d questions is reached." % QUESTION_LIMIT}
-        if self.mode == "ai_only" and number > AI_ONLY_QUESTIONS:
-            return {"question": None, "reason": "AI-only mode: stopping after %d questions."
-                    % AI_ONLY_QUESTIONS}
+
+        if self.pending_followup is not None:
+            pf = self.pending_followup
+            self.last_suggested_question = pf["question"]
+            self.last_suggested_project = pf["project"]
+            self.last_suggested_probe = pf["probe"]
+            self.last_was_followup = True
+            return {
+                "question": one_line(pf["question"]),
+                "reason": one_line(pf["reason"]),
+                "area": pf["area"],
+                "project": pf["project"]["name"],
+                "evidence": pf["evidence"],
+            }
+
+        if self.mode == "ai_only":
+            stop, stop_reason = self._should_stop_ai_only()
+            if stop:
+                return {"question": None, "reason": one_line(stop_reason)}
+
+        self.last_was_followup = False
         area, fallback_question, fallback_reason = QUESTIONS[number - 1]
         if not self.projects:
+            q_text = fallback_question.format(project="your main project")
+            self.last_suggested_question = q_text
             return {
-                "question": fallback_question.format(project="your main project"),
+                "question": q_text,
                 "reason": fallback_reason,
                 "area": area,
             }
 
-        project = self.projects[(number - 1) % len(self.projects)]
-        queue = project["probe_queue"]
-        probe = queue[project["probe_index"] % len(queue)]
+        project, probe = self._select_next_project_and_probe(number)
         self.last_suggested_project = project
         self.last_suggested_probe = probe
 
         target_area = probe["area"]
-        question = fallback_question.format(project=project["name"])
-        reason = fallback_reason
+        question, reason = _fallback_probe_question(project, probe)
 
         if self.llm.available:
+            prior_ctx = (
+                ""
+                if probe["probe_type"] in ("contradicted_claim", "contradicted_timeline", "blame_contradiction")
+                else self._prior_project_context(project)
+            )
             llm_out = self.llm.suggest_question(
                 project_name=project["name"],
                 target_area=target_area,
@@ -593,13 +1032,13 @@ class MinimalCopilot(object):
                 resume_claim=probe["resume_claim"],
                 repo_finding=probe["repo_finding"],
                 previous_questions=self.asked_questions,
+                prior_context=prior_ctx,
             )
             if llm_out is not None:
-                question = llm_out["question"]
-                reason = llm_out["reason"]
-                if llm_out.get("area") in VALID_AREAS:
-                    target_area = llm_out["area"]
+                question = one_line(llm_out["question"])
+                reason = one_line(llm_out["reason"])
 
+        self.last_suggested_question = question
         return {
             "question": question,
             "reason": reason,
@@ -611,21 +1050,53 @@ class MinimalCopilot(object):
     def asked(self, question):
         self.question = question
         self.asked_questions.append(question)
-        if self.last_suggested_project is not None:
-            self.last_suggested_project["probe_index"] += 1
+        asked_norm = one_line(question).lower()
+        suggested_norm = one_line(self.last_suggested_question).lower() if self.last_suggested_question else ""
+
+        if suggested_norm and asked_norm == suggested_norm and self.last_suggested_project is not None:
+            self.active_project = self.last_suggested_project
+            self.active_probe = self.last_suggested_probe
+            if self.last_was_followup:
+                self.pending_followup = None
+            else:
+                self.last_suggested_project["probe_index"] += 1
+        else:
+            self.pending_followup = None
+            project = self._infer_project_for_custom_question(question)
+            self.active_project = project
+            area = infer_area_from_question(question)
+            if project is not None:
+                self.active_probe = {
+                    "area": area,
+                    "probe_type": "custom",
+                    "resume_claim": project["resume_summary"],
+                    "repo_finding": project["repo_context"],
+                    "evidence": project["evidence"][:1],
+                    "is_followup": False,
+                }
+            else:
+                self.active_probe = {
+                    "area": area,
+                    "probe_type": "custom",
+                    "resume_claim": "Candidate's resume projects.",
+                    "repo_finding": "Evaluate strictly against the question asked.",
+                    "evidence": [],
+                    "is_followup": False,
+                }
         return {}
 
     def record(self, candidate_answer):
         words, quote = first_words(candidate_answer)
         turn_num = len(self.turns) + 1
-        project = self.last_suggested_project or (self.projects[0] if self.projects else None)
-        probe = self.last_suggested_probe
+        project = self.active_project or self.last_suggested_project or (self.projects[0] if self.projects else None)
+        probe = self.active_probe or self.last_suggested_probe
 
         assessment = "Turn %d recorded (%d word(s)); insufficient signal to verify." % (turn_num, words)
         follow_up = None
         signal = "unclear"
         depth_level = 0
         area = probe["area"] if probe is not None else "understanding"
+        probe_type = probe.get("probe_type", "understanding") if probe is not None else "understanding"
         repo_evidence = probe["evidence"] if probe is not None else (project["evidence"][:1] if project else [])
 
         if words == 0:
@@ -638,18 +1109,32 @@ class MinimalCopilot(object):
                 resume_claim=probe["resume_claim"],
                 repo_finding=probe["repo_finding"],
                 candidate_answer=candidate_answer,
-                probe_type=probe["probe_type"],
+                probe_type=probe_type,
             )
             if llm_out is not None:
+                gate = gate_answer_signal(
+                    model_signal=llm_out["verdict_signal"],
+                    model_depth=llm_out["depth_level"],
+                    candidate_answer=candidate_answer,
+                    paths=project["paths"],
+                    symbols=project["symbols"],
+                    tech_scan=project["tech_scan"],
+                    probe_type=probe_type,
+                    had_injection=bool(llm_out.get("had_injection", False)),
+                    question=self.question,
+                )
+                signal = gate["signal"]
+                depth_level = gate["depth_level"]
                 assessment = llm_out["assessment"]
-                follow_up = llm_out["follow_up"]
-                signal = llm_out["verdict_signal"]
-                depth_level = llm_out["depth_level"]
+                if gate["note"]:
+                    assessment = "%s (%s)" % (assessment.rstrip("."), gate["note"])
+                follow_up = gate["follow_up"] or llm_out["follow_up"]
 
         self.turns.append({
             "turn": turn_num,
             "project_repo": project["repo"] if project else None,
             "area": area,
+            "probe_type": probe_type,
             "question": self.question,
             "words": words,
             "quote": quote,
@@ -658,6 +1143,33 @@ class MinimalCopilot(object):
             "depth_level": depth_level,
             "repo_evidence": repo_evidence,
         })
+
+        already_followup = bool(probe and probe.get("is_followup"))
+        if (
+            signal == "unclear"
+            and follow_up
+            and not already_followup
+            and project is not None
+            and probe is not None
+            and one_line(follow_up) not in self.asked_questions
+        ):
+            self.pending_followup = {
+                "question": one_line(follow_up),
+                "reason": "Previous answer lacked verifiable code identifiers on %s; probing deeper." % project["name"],
+                "area": area,
+                "project": project,
+                "evidence": repo_evidence or project["evidence"][:1],
+                "probe": {
+                    "area": area,
+                    "probe_type": probe_type,
+                    "resume_claim": probe["resume_claim"],
+                    "repo_finding": probe["repo_finding"],
+                    "evidence": repo_evidence or project["evidence"][:1],
+                    "is_followup": True,
+                },
+            }
+        else:
+            self.pending_followup = None
 
         feedback = {
             "assessment": assessment,
@@ -704,35 +1216,18 @@ class MinimalCopilot(object):
     def report(self):
         answered = any(t["quote"] is not None for t in self.turns)
 
-        # 1. Per-project verdicts (strictly require repo + conversation evidence to leave Inconclusive)
         project_reports = []
-        project_verdict_map = {}
         all_repo_evidence = []
         for project in self.projects:
             all_repo_evidence.extend(project["evidence"][:1])
             p_turns = [t for t in self.turns if t["project_repo"] == project["repo"] and t["quote"] is not None]
-            v_turns = [t for t in p_turns if t["signal"] == "verified"]
-            c_turns = [t for t in p_turns if t["signal"] == "contradicted"]
-            max_depth = max((t["depth_level"] for t in v_turns), default=0)
-
             p_ans_ev = [{"type": "answer", "turn": t["turn"], "quote": t["quote"]} for t in p_turns]
             p_repo_ev = list(project["evidence"])
             for t in p_turns:
                 p_repo_ev.extend(t.get("repo_evidence") or [])
             combined_ev = dedup_evidence(p_repo_ev + p_ans_ev)
 
-            if not p_turns:
-                p_verdict = "Inconclusive"
-            elif len(c_turns) >= 2 or (len(c_turns) >= 1 and len(v_turns) == 0 and project["contradicted_claims_count"] >= 1):
-                p_verdict = "Not Author"
-            elif (len(v_turns) >= 1 and len(c_turns) == 0 and max_depth >= 2) or (
-                len(v_turns) >= 2 and len(v_turns) > len(c_turns)
-            ):
-                p_verdict = "Author"
-            else:
-                p_verdict = "Inconclusive"
-
-            project_verdict_map[project["repo"]] = p_verdict
+            p_verdict = self._project_verdict(project)
             project_reports.append({
                 "name": project["name"],
                 "repo": project["repo"],
@@ -740,21 +1235,19 @@ class MinimalCopilot(object):
                 "evidence": combined_ev,
             })
 
-        # 2. Overall verdict
         p_verdicts = [p["verdict"] for p in project_reports]
         all_ans_ev = self.answer_evidence()
         if not answered:
             overall_verdict = "Inconclusive"
         elif "Not Author" in p_verdicts and "Author" not in p_verdicts:
             overall_verdict = "Not Author"
-        elif "Author" in p_verdicts and "Not Author" not in p_verdicts:
+        elif p_verdicts and all(v == "Author" for v in p_verdicts):
             overall_verdict = "Author"
         else:
             overall_verdict = "Inconclusive"
 
         overall_evidence = dedup_evidence(all_ans_ev + all_repo_evidence) if overall_verdict != "Inconclusive" else all_ans_ev
 
-        # 3. Skill levels (ownership, understanding, design_reasoning)
         skills = {}
         for area in ("ownership", "understanding", "design_reasoning"):
             area_verified = [
@@ -771,7 +1264,6 @@ class MinimalCopilot(object):
             else:
                 skills[area] = {"level": None, "evidence": []}
 
-        # 4. Job-fit scoring (only assign non-null level when BOTH code/config AND verified conversation evidence exist)
         job_fit = []
         for idx, line in enumerate(self.requirements):
             jd_ev = {"type": "job_description", "quote": line}
@@ -794,7 +1286,14 @@ class MinimalCopilot(object):
                         req_ans_ev.append({"type": "answer", "turn": t["turn"], "quote": t["quote"]})
                         req_depths.append(t["depth_level"])
 
-            if req_repo_ev and req_ans_ev:
+            if (
+                not req_repo_ev
+                and re.search(r"\b(?:design\s+reasoning|trade[- ]?offs?|new\s+constraint)\b", line, re.I)
+                and skills["design_reasoning"]["level"] is not None
+            ):
+                fit_level = skills["design_reasoning"]["level"]
+                fit_ev = dedup_evidence([jd_ev] + skills["design_reasoning"]["evidence"])
+            elif req_repo_ev and req_ans_ev:
                 fit_level = max(1, min(4, max(req_depths)))
                 fit_ev = dedup_evidence([jd_ev] + req_repo_ev + req_ans_ev)
             else:
@@ -807,7 +1306,6 @@ class MinimalCopilot(object):
                 "evidence": fit_ev,
             })
 
-        # 5. Calibrated heuristics
         heuristics = []
         for project in self.projects:
             heuristics.append({
@@ -815,24 +1313,48 @@ class MinimalCopilot(object):
                 "raw_value": project["contradicted_claims_count"],
                 "threshold": "0 contradicted claims expected",
                 "verdict": (
-                    "Flagged: %d resume claim(s) contradicted by code/config/build evidence."
+                    "Flagged: %d resume claim(s) contradicted by code/config/git blame evidence."
                     % project["contradicted_claims_count"]
                     if project["contradicted_claims_count"] > 0
                     else "Clean: no resume claims contradicted by automated repository checks."
                 ),
-                "source": "Deterministic scan of committed code/config on main, git history, and build logs.",
+                "source": "Deterministic scan of committed code/config, git history, git blame, and build logs.",
             })
+            single_dump_flag = (
+                project["biggest_share"] >= 0.85
+                and project["commits"] <= 3
+                and project.get("total_lines_changed", 0) >= 200
+                and project["span_days"] <= 1.0
+                and project.get("has_timeline_contradiction", False)
+            )
+            dump_detail = "commits=%d, total_lines=%d, span_days=%.1f, timeline_contradicted=%s" % (
+                project["commits"],
+                project.get("total_lines_changed", 0),
+                project["span_days"],
+                project.get("has_timeline_contradiction", False),
+            )
             heuristics.append({
-                "name": "Largest commit share in %s" % project["repo"],
+                "name": "Single-commit dump check in %s" % project["repo"],
                 "raw_value": round(project["biggest_share"] * 100.0, 1),
-                "threshold": "<= 70% single-commit share (with -M rename detection)",
+                "threshold": "biggest_share >= 85%, commits <= 3, total_lines_changed >= 200, span <= 1 day, and resume claims a multi-week period",
                 "verdict": (
-                    "High concentration: verify incremental authorship in interview."
-                    if project["biggest_share"] > 0.70
-                    else "Incremental commit distribution observed."
+                    "Flag for the interviewer: single-commit dump pattern matches (%s)." % dump_detail
+                    if single_dump_flag
+                    else "No single-commit dump flag (%s)." % dump_detail
                 ),
-                "source": "Git numstat analysis with -M rename detection on branch main.",
+                "source": "Calibrated on 12 starter repos (doc/heuristics.md): sprint-board 99.1%; highest normal roomsplit 53.7% / 8 commits.",
             })
+            if project.get("author_count", 1) >= 2 and project.get("overall_blame_share") is not None:
+                heuristics.append({
+                    "name": "Candidate git blame line share in %s" % project["repo"],
+                    "raw_value": round(project["overall_blame_share"] * 100.0, 1),
+                    "threshold": ">= 70% subsystem line share for verified area; <= 20% when teammate >= 60% for contradicted area",
+                    "verdict": (
+                        "Multi-author repository (%d authors): subsystem claims checked per file via git blame."
+                        % project["author_count"]
+                    ),
+                    "source": "git blame --line-porcelain across committed non-doc source files on branch main.",
+                })
 
         v_total = sum(1 for t in self.turns if t["signal"] == "verified")
         c_total = sum(1 for t in self.turns if t["signal"] == "contradicted")
@@ -854,9 +1376,8 @@ class MinimalCopilot(object):
         }
 
     def rank(self, job_description, reports):
-        """Deterministically rank interviewed candidates from their final reports."""
-        verdict_pts = {"Author": 40, "Inconclusive": 10, "Not Author": -30}
-        proj_pts = {"Author": 15, "Inconclusive": 0, "Not Author": -20}
+        """Deterministically rank candidates by verified ownership and job-fit without project-count bias."""
+        verdict_pts = {"Author": 60, "Inconclusive": 15, "Not Author": -50}
 
         scored = []
         for idx, entry in enumerate(reports):
@@ -867,11 +1388,21 @@ class MinimalCopilot(object):
             skills = rep.get("skills") or {}
             job_fit = rep.get("job_fit") or []
 
-            skill_levels = [
+            n_proj = max(1, len(projects))
+            author_projs = sum(1 for p in projects if p.get("verdict") == "Author")
+            not_author_projs = sum(1 for p in projects if p.get("verdict") == "Not Author")
+            proj_norm_pts = round((author_projs / float(n_proj)) * 20.0 - (not_author_projs / float(n_proj)) * 25.0)
+
+            ownership_lvl = (
+                skills["ownership"]["level"]
+                if isinstance(skills.get("ownership"), dict) and isinstance(skills["ownership"].get("level"), int)
+                else 0
+            )
+            other_skill_sum = sum(
                 skills[a]["level"]
-                for a in ("ownership", "understanding", "design_reasoning")
+                for a in ("understanding", "design_reasoning")
                 if isinstance(skills.get(a), dict) and isinstance(skills[a].get("level"), int)
-            ]
+            )
             fit_levels = [
                 item["level"]
                 for item in job_fit
@@ -882,32 +1413,38 @@ class MinimalCopilot(object):
                 if isinstance(item, dict)
                 and any(e.get("type") in REPO_EVIDENCE_TYPES for e in (item.get("evidence") or []))
             )
-            author_projs = sum(1 for p in projects if p.get("verdict") == "Author")
-            not_author_projs = sum(1 for p in projects if p.get("verdict") == "Not Author")
+            repo_tie_pts = (fit_repo_matches * 2) if verdict != "Not Author" else 0
 
             score = (
                 verdict_pts.get(verdict, 0)
-                + sum(proj_pts.get(p.get("verdict"), 0) for p in projects)
-                + sum(skill_levels) * 5
-                + sum(fit_levels) * 4
-                + fit_repo_matches * 2
+                + proj_norm_pts
+                + ownership_lvl * 6
+                + sum(fit_levels) * 6
+                + other_skill_sum * 4
+                + repo_tie_pts
             )
 
             reason = (
-                "Score %d: verdict=%s, projects Author=%d/Not Author=%d, "
-                "skill_sum=%d, job_fit_levels=%d, verified_jd_repo_matches=%d/%d."
+                "Score %d: verdict=%s, ownership_ratio=%d/%d, ownership_lvl=%d, "
+                "verified_job_fit_sum=%d (%d/%d reqs verified, %d repo matches)."
                 % (
                     score,
                     verdict,
                     author_projs,
-                    not_author_projs,
-                    sum(skill_levels),
+                    len(projects),
+                    ownership_lvl,
                     sum(fit_levels),
-                    fit_repo_matches,
+                    len(fit_levels),
                     len(job_fit),
+                    fit_repo_matches,
                 )
             )
-            scored.append((-score, cand, idx, reason))
+            if verdict == "Inconclusive":
+                reason += (
+                    " Uncertainty: Inconclusive (not treated as Not Author); "
+                    "ranked below verified Author(s) and above Not Author(s) until more evidence is gathered."
+                )
+            scored.append((-score, cand, idx, one_line(reason)))
 
         scored.sort(key=lambda x: (x[0], x[1], x[2]))
         return {

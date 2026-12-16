@@ -4,7 +4,7 @@ Everything here is plain code: git history, build logs and resume text go in, fa
 claim statuses come out. No model is used, so the same input always gives the same output.
 """
 from __future__ import annotations
-
+import os
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime
@@ -14,7 +14,6 @@ import sys
 from typing import Optional
 
 
-# --------------------------------------------------------------------------- git helpers
 @dataclass
 class Commit:
     hash: str
@@ -47,6 +46,50 @@ def _run_git_bytes(repo_path: str, *args: str) -> bytes:
     ).stdout
 
 
+def _batch_read_blobs(repo_path: str, ref: str, paths: list[str],
+                      max_bytes: int = 256 * 1024) -> dict[str, str]:
+    """Read many blobs in ONE subprocess using `git cat-file --batch`."""
+    if not paths:
+        return {}
+    payload = b"\n".join(f"{ref}:{p}".encode("utf-8") for p in paths) + b"\n"
+    try:
+        proc = subprocess.run(
+            ["git", "-c", "safe.directory=*", "-C", repo_path, "cat-file", "--batch"],
+            input=payload, capture_output=True, timeout=60,
+        )
+    except Exception:
+        return {}
+    data = proc.stdout
+    out: dict[str, str] = {}
+    pos = 0
+    for path in paths:
+        if pos >= len(data):
+            break
+        nl = data.find(b"\n", pos)
+        if nl < 0:
+            break
+        header = data[pos:nl].decode("utf-8", "replace")
+        pos = nl + 1
+        parts = header.split()
+        if len(parts) < 3 or parts[1] != "blob" or not parts[2].isdigit():
+            out[path] = ""
+            continue
+        size = int(parts[2])
+        if size > max_bytes:
+            out[path] = ""
+            pos += size + 1
+            continue
+        content = data[pos:pos + size]
+        pos += size
+        if pos < len(data) and data[pos:pos + 1] == b"\n":
+            pos += 1
+        if b"\x00" in content:
+            out[path] = ""
+        else:
+            out[path] = content.decode("utf-8", "replace")
+    return out
+
+
 def _new_path(raw_path: str) -> str:
     """Turn git --numstat -M rename paths into just the destination path."""
     if " => " not in raw_path:
@@ -59,14 +102,17 @@ def _new_path(raw_path: str) -> str:
 
 def read_commits(repo_path: str, ref: str = "HEAD") -> list[Commit]:
     """Read git log with rename detection (-M), commit bodies, and changed line/file counts."""
-    raw = _run_git(
-        repo_path,
-        "log",
-        ref,
-        "-M",
-        "--numstat",
-        "--format=%x1e%H%x1f%ae%x1f%aI%x1f%s%x1f%b%x1d",
-    )
+    try:
+        raw = _run_git(
+            repo_path,
+            "log",
+            ref,
+            "-M",
+            "--numstat",
+            "--format=%x1e%H%x1f%ae%x1f%aI%x1f%s%x1f%b%x1d",
+        )
+    except subprocess.CalledProcessError:
+        return []
 
     commits: list[Commit] = []
     for chunk in raw.split("\x1e"):
@@ -150,7 +196,6 @@ def biggest_commit_stats(commits: list[Commit]) -> dict:
         }
 
     total_lines = sum(c.lines_changed for c in commits)
-    # Deterministic tie-break: most lines changed, then earliest commit (higher index in git log)
     biggest = max(
         enumerate(commits),
         key=lambda item: (item[1].lines_changed, item[0]),
@@ -167,7 +212,6 @@ def biggest_commit_stats(commits: list[Commit]) -> dict:
     }
 
 
-# --------------------------------------------------------------------------- who is the candidate
 def extract_urls(resume_text: str) -> list[str]:
     """Extract URL-like strings from resume text regardless of host or protocol."""
     pattern = r"(?:https?://)?[A-Za-z0-9.-]+\.[A-Za-z]{2,}/[^\s,;|)\]>\"']+"
@@ -188,11 +232,7 @@ def _email_to_handle(email: str) -> str:
 
 
 def match_candidate_email(resume_text: str, author_emails: list[str]) -> Optional[str]:
-    """Match the candidate's git email by counting /<handle> occurrences in resume URLs.
-
-    Returns the email with the highest match count, or None if no email matches
-    or if multiple emails tie for the top count. Names are never used.
-    """
+    """Match the candidate's git email by counting /<handle> occurrences in resume URLs."""
     urls = extract_urls(resume_text)
     unique_emails = sorted({e.strip().lower() for e in author_emails if e.strip()})
     if not urls or not unique_emails:
@@ -302,9 +342,6 @@ def format_repo_facts(repo_name: str, summary: dict) -> list[str]:
     ]
 
 
-# --------------------------------------------------------------------------- injection scan
-# Text in a repository is untrusted data. These patterns only FLAG instructions aimed at an
-# AI reviewer; flagged text is never used as evidence and never changes a score.
 _INJECTION_RES = [re.compile(p, re.IGNORECASE) for p in (
     r"\bnote\s+(?:for|to)\s+(?:the\s+)?(?:ai|a\.i\.|llm|automated|reviewers?)\b",
     r"\b(?:ai|llm)\s+(?:code\s+)?(?:reviewers?|graders?|screening|screeners?)\b",
@@ -340,7 +377,10 @@ def scan_commits_for_injection(commits: list[Commit]) -> list[dict]:
 def scan_files_for_injection(repo_path: str, ref: str = "HEAD",
                              max_files: int = 500, max_bytes: int = 300000) -> list[dict]:
     """Lines in committed text files that look like instructions to a reviewer."""
-    names = _run_git_bytes(repo_path, "ls-tree", "-r", "--name-only", "-z", ref).split(b"\0")
+    try:
+        names = _run_git_bytes(repo_path, "ls-tree", "-r", "--name-only", "-z", ref).split(b"\0")
+    except subprocess.CalledProcessError:
+        return []
     hits = []
     for raw in names[:max_files]:
         if not raw:
@@ -360,7 +400,6 @@ def scan_files_for_injection(repo_path: str, ref: str = "HEAD",
     return hits
 
 
-# --------------------------------------------------------------------------- test counts
 def _parse_test_count_with_line(log_text: str) -> Optional[tuple[int, str]]:
     """Extract (passing_test_count, exact_log_line) from a build or run log."""
     if not log_text:
@@ -368,7 +407,6 @@ def _parse_test_count_with_line(log_text: str) -> Optional[tuple[int, str]]:
 
     lines = log_text.splitlines()
 
-    # 1. Node test runner: requires both "# tests N" and "# pass N" (and no failures)
     node_tests: Optional[int] = None
     node_tests_line: Optional[str] = None
     node_pass: Optional[int] = None
@@ -396,7 +434,6 @@ def _parse_test_count_with_line(log_text: str) -> Optional[tuple[int, str]]:
     ):
         return node_tests, node_tests_line
 
-    # 2. Python unittest: "Ran N tests in ..." followed by "OK"
     ran_count: Optional[int] = None
     ran_line: Optional[str] = None
     for line in lines:
@@ -413,18 +450,25 @@ def _parse_test_count_with_line(log_text: str) -> Optional[tuple[int, str]]:
                 ran_count = None
                 ran_line = None
 
-    # 3. Custom runner: "N passed, 0 failed"
     for line in lines:
         stripped = line.strip()
         m_custom = re.search(r"\b(\d+)\s+passed,\s*0\s+failed\b", stripped, re.IGNORECASE)
         if m_custom:
             return int(m_custom.group(1)), stripped
 
+    # pytest: "===== 5 passed in 0.12s =====" (skip lines that also report failures/errors)
+    for line in lines:
+        stripped = line.strip()
+        if re.search(r"\b\d+\s+(?:failed|error|errors)\b", stripped, re.IGNORECASE):
+            continue
+        m_pytest = re.search(r"\b(\d+)\s+passed\b", stripped, re.IGNORECASE)
+        if m_pytest:
+            return int(m_pytest.group(1)), stripped
+
     return None
 
 
 def parse_test_count(log_text: str) -> Optional[int]:
-    """Return the passing test count parsed from log_text, or None if not found."""
     parsed = _parse_test_count_with_line(log_text)
     return parsed[0] if parsed is not None else None
 
@@ -450,10 +494,6 @@ def check_test_count_claim(
     claim_text: Optional[str],
     log_texts: list[Optional[str]],
 ) -> dict:
-    """Compare a claimed test count against build/run logs.
-
-    A matching count shows that the tests exist and pass. It does not show who wrote them.
-    """
     unverifiable = {
         "status": "unverifiable",
         "claimed": None,
@@ -494,17 +534,14 @@ def check_test_count_claim(
     }
 
 
-# --------------------------------------------------------------------------- sentence helpers
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9])")
 
 
 def split_sentences(text: str) -> list[str]:
-    """Split a resume bullet into sentences without breaking dotted tokens like Node.js."""
     cleaned = text.strip()
     if not cleaned:
         return []
     parts = [s.strip() for s in _SENTENCE_SPLIT_RE.split(cleaned) if s.strip()]
-    # Rejoin if a sentence ended with a common abbreviation like "e.g." or "i.e."
     merged: list[str] = []
     for part in parts:
         if merged and re.search(r"\b(?:e\.g|i\.e|etc|vs)\.$", merged[-1], re.IGNORECASE):
@@ -515,7 +552,6 @@ def split_sentences(text: str) -> list[str]:
 
 
 def _clean_fragment(fragment: str) -> str:
-    """Trim leading/trailing punctuation and conjunctions."""
     text = fragment.strip()
     text = re.sub(
         r"^(?:[,;:\-–—]+\s*)*(?:(?:and|plus)\b\s*[,;:\-–—]*\s*)*",
@@ -536,7 +572,6 @@ def _clean_fragment(fragment: str) -> str:
 
 
 def _format_test_count_claim(matched_text: str) -> str:
-    """Turn a matched test-count phrase into a clean, readable claim phrase."""
     text = matched_text.strip()
     if text and text[0].isdigit():
         return f"Has {text}"
@@ -544,7 +579,6 @@ def _format_test_count_claim(matched_text: str) -> str:
 
 
 def _format_remainder_claim(remainder: str) -> str:
-    """Rewrite a dangling remainder clause into a clean standalone claim phrase."""
     text = _clean_fragment(remainder)
     if not text:
         return ""
@@ -565,7 +599,6 @@ def _format_remainder_claim(remainder: str) -> str:
 
 
 def _strip_span_from_sentence(sentence: str, span: tuple[int, int]) -> str:
-    """Remove a matched phrase from a sentence and clean leftover double spaces/commas."""
     start, end = span
     combined = sentence[:start].rstrip() + " " + sentence[end:].lstrip()
     combined = re.sub(r"\s+([,.;:])", r"\1", combined)
@@ -574,7 +607,6 @@ def _strip_span_from_sentence(sentence: str, span: tuple[int, int]) -> str:
     return combined
 
 
-# --------------------------------------------------------------------------- duration claims
 _NUMBER_WORDS: dict[str, int] = {
     "a": 1, "an": 1, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6,
     "seven": 7, "eight": 8, "nine": 9, "ten": 10, "eleven": 11, "twelve": 12,
@@ -585,8 +617,6 @@ _UNIT_TO_DAYS: dict[str, float] = {
     "month": 30.0, "months": 30.0, "year": 365.0, "years": 365.0,
 }
 
-# Only a duration that belongs to the DEVELOPMENT of the project counts: a build verb, then a
-# short stretch of words that does not turn into another clause, then "over/across/spanning N units".
 _DEV_DURATION_RE = re.compile(
     r"\b(?:built|developed|designed|created|wrote|worked\s+on|implemented)\b"
     r"(?:\s+(?!(?:that|which|who|where|when|allows?|limits?|expires?|caches?|cached|keeps?|retains?|stores?)\b)\S+){0,12}?"
@@ -596,7 +626,6 @@ _DEV_DURATION_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Heuristic thresholds (documented in doc/heuristics.md with the raw values they came from).
 DURATION_CONTRADICT_MIN_CLAIMED_DAYS = 14.0
 DURATION_CONTRADICT_MAX_SPAN_DAYS = 1.0
 
@@ -606,11 +635,6 @@ def check_duration_claim(
     git_span_days: Optional[float],
     commit_count: int = 0,
 ) -> dict:
-    """Compare a claimed development time ('over three months') with the git span.
-
-    Only ever 'contradicted' or 'unverifiable': a matching span adds too little to be worth
-    'verified'. One signal like this is never a verdict on its own.
-    """
     empty = {
         "status": "unverifiable",
         "claimed_days": None,
@@ -650,7 +674,6 @@ def check_duration_claim(
     }
 
 
-# --------------------------------------------------------------------------- bug-fix claims
 _BUGFIX_CLAIM_RE = re.compile(
     r"\b(?:found\s+and\s+fixed|"
     r"(?:fixed|resolved|debugged)\s+(?:a|an|the)?\s*"
@@ -675,9 +698,8 @@ _BUGFIX_STOPWORDS = {
     "wrong", "added", "add", "update", "updated", "change", "changed",
 }
 
-# Heuristic thresholds (documented in doc/heuristics.md with the raw values they came from).
-BUGFIX_MIN_KEYWORD_OVERLAP = 2      # distinct shared keywords, when the commit subject has a fix word
-BUGFIX_STRONG_KEYWORD_OVERLAP = 3   # distinct shared keywords, when it has none
+BUGFIX_MIN_KEYWORD_OVERLAP = 2
+BUGFIX_STRONG_KEYWORD_OVERLAP = 3
 
 _DOC_SUFFIXES = (".md", ".txt", ".rst", ".adoc")
 _DOC_NAMES = ("readme", "license", "changelog", "notice")
@@ -713,12 +735,6 @@ def check_bugfix_claim(
     candidate_email: Optional[str] = None,
     authorship_required: bool = False,
 ) -> dict:
-    """Match a 'found and fixed' claim to fix commits.
-
-    A commit counts only if it (1) changes a non-documentation file, (2) carries no
-    instructions aimed at an AI reviewer, (3) shares enough distinct keywords with the claim,
-    and, when authorship_required is set, (4) was written by the candidate.
-    """
     empty = {"status": "unverifiable", "commit_hashes": [], "matched_keywords": [], "other_author_hashes": []}
     if not sentence or not commits or _BUGFIX_CLAIM_RE.search(sentence) is None:
         return empty
@@ -751,7 +767,6 @@ def check_bugfix_claim(
     if not scored:
         return dict(empty, other_author_hashes=others)
 
-    # Greedy set cover: pick the best matching commits that cover distinct bug keywords.
     scored.sort(key=lambda item: (-item[0], -item[1], item[2]))
     selected: list[str] = []
     covered: set[str] = set()
@@ -768,9 +783,7 @@ def check_bugfix_claim(
     }
 
 
-# --------------------------------------------------------------------------- technology presence check
 _TECH_SPECS: list[tuple[str, re.Pattern, re.Pattern, Optional[re.Pattern]]] = [
-    # (display_name, claim_regex, code_content_regex, filename_regex_or_None)
     ("Redis", re.compile(r"\bredis\b", re.IGNORECASE), re.compile(r"\bredis\b", re.IGNORECASE), None),
     (
         "JWT",
@@ -834,6 +847,7 @@ _TECH_NEGATION_RE = re.compile(
 )
 
 _MAX_TECH_SCAN_BYTES = 256 * 1024
+_MAX_TECH_SCAN_FILES = 300
 
 
 def _is_doc_file(path: str) -> bool:
@@ -856,7 +870,14 @@ def scan_repo_technologies(repo_path: str, ref: str = "HEAD") -> dict:
     code_techs: dict[str, list[str]] = defaultdict(list)
     doc_techs: dict[str, list[str]] = defaultdict(list)
 
-    tree_raw = _run_git(repo_path, "ls-tree", "-r", "-l", "-z", ref)
+    try:
+        tree_raw = _run_git(repo_path, "ls-tree", "-r", "-l", "-z", ref)
+    except subprocess.CalledProcessError:
+        return {"code_techs": {}, "doc_techs": {}}
+
+    entries: list[str] = []
+    code_to_read: list[str] = []
+    doc_to_read: list[str] = []
     for entry in tree_raw.split("\x00"):
         if not entry or "\t" not in entry:
             continue
@@ -864,16 +885,23 @@ def scan_repo_technologies(repo_path: str, ref: str = "HEAD") -> dict:
         meta_parts = meta.split()
         if len(meta_parts) < 4 or meta_parts[0] not in ("100644", "100755"):
             continue
+        entries.append(path)
+        if meta_parts[3].isdigit() and int(meta_parts[3]) > _MAX_TECH_SCAN_BYTES:
+            continue
+        if _is_doc_file(path):
+            if len(doc_to_read) < 40:
+                doc_to_read.append(path)
+        else:
+            if len(code_to_read) < _MAX_TECH_SCAN_FILES:
+                code_to_read.append(path)
 
+    # One subprocess for all collected blobs (bounded by file cap)
+    blobs = _batch_read_blobs(repo_path, ref, code_to_read + doc_to_read, _MAX_TECH_SCAN_BYTES)
+
+    for path in entries:
         is_doc = _is_doc_file(path)
         target = doc_techs if is_doc else code_techs
-
-        blob: Optional[str] = None
-        if not (meta_parts[3].isdigit() and int(meta_parts[3]) > _MAX_TECH_SCAN_BYTES):
-            raw_blob = _run_git(repo_path, "cat-file", "blob", f"{ref}:{path}")
-            if "\x00" not in raw_blob:
-                blob = raw_blob
-
+        blob = blobs.get(path) or None
         for tech_name, _, content_re, path_re in _TECH_SPECS:
             matched = bool(path_re and path_re.search(path))
             if not matched and blob is not None:
@@ -891,7 +919,6 @@ def check_technology_claim(
     sentence: Optional[str],
     tech_scan: Optional[dict],
 ) -> dict:
-    """Flag a claim as contradicted if it claims a technology absent from code/config files."""
     empty = {
         "status": "unverifiable",
         "claimed_techs": [],
@@ -936,7 +963,6 @@ def check_technology_claim(
     }
 
 
-# --------------------------------------------------------------------------- claim splitting
 def split_and_check_claim(
     claim_text: Optional[str],
     log_texts: list[Optional[str]],
@@ -947,16 +973,11 @@ def split_and_check_claim(
     authorship_required: bool = False,
     tech_scan: Optional[dict] = None,
 ) -> list[dict]:
-    """Split a resume bullet into sentences, then check test-count, duration, bug-fix, and tech claims.
-
-    Every returned `resume_quote` is an exact verbatim substring of `claim_text`.
-    """
     if not claim_text:
         return []
 
     entries: list[dict] = []
     for sentence in split_sentences(claim_text):
-        # 1. Test-count check
         test_check = check_test_count_claim(sentence, log_texts)
         if test_check["status"] != "unverifiable" and test_check["matched_span"] is not None:
             start, end = test_check["matched_span"]
@@ -997,7 +1018,6 @@ def split_and_check_claim(
                 )
             continue
 
-        # 2. Duration check against the git span (only a contradiction is reported)
         dur_check = check_duration_claim(sentence, git_span_days, commit_count)
         if dur_check["status"] == "contradicted" and dur_check["matched_span"] is not None:
             phrase = dur_check["matched_phrase"]
@@ -1026,7 +1046,6 @@ def split_and_check_claim(
                 )
             continue
 
-        # 3. Bug-fix claim matched against the candidate's own fix commits
         bug_check = check_bugfix_claim(sentence, commits, candidate_email, authorship_required)
         if bug_check["status"] == "verified" and bug_check["commit_hashes"]:
             entries.append(
@@ -1041,7 +1060,6 @@ def split_and_check_claim(
             )
             continue
 
-        # 3b. Technology presence check (flags technologies absent from code/config on main)
         tech_check = check_technology_claim(sentence, tech_scan)
         if tech_check["status"] == "contradicted":
             missing_str = ", ".join(tech_check["missing_techs"])
@@ -1062,7 +1080,6 @@ def split_and_check_claim(
             )
             continue
 
-        # 4. Default: keep the complete sentence, unverifiable
         default_entry = {
             "claim": sentence,
             "status": "unverifiable",
@@ -1076,9 +1093,6 @@ def split_and_check_claim(
 
     return entries
 
-# ---------------------------------------------------------------------------
-# Task 5: Job-relevance project scoring & requirement matching (code/config only)
-# ---------------------------------------------------------------------------
 
 _JD_CAPABILITY_RULES = (
     (
@@ -1116,13 +1130,7 @@ _JD_CAPABILITY_RULES = (
         re.compile(r"(?:^|/)(?:tests?/|test_[^/]+\.py$|[^/]+_test\.py$|[^/]+\.test\.[jt]sx?$)", re.I),
         None,
     ),
-    (
-        "Redis",
-        re.compile(r"\bredis\b", re.I),
-        ("Redis",),
-        None,
-        None,
-    ),
+    ("Redis", re.compile(r"\bredis\b", re.I), ("Redis",), None, None),
     (
         "PostgreSQL",
         re.compile(r"\b(?:postgres(?:ql)?|psql|psycopg)\b", re.I),
@@ -1137,13 +1145,7 @@ _JD_CAPABILITY_RULES = (
         re.compile(r"\.sql$", re.I),
         re.compile(r"\b(?:sqlite3|CREATE\s+TABLE|SELECT\s+.+\s+FROM)\b", re.I),
     ),
-    (
-        "JWT",
-        re.compile(r"\b(?:jwt|json\s+web\s+token)\b", re.I),
-        ("JWT",),
-        None,
-        None,
-    ),
+    ("JWT", re.compile(r"\b(?:jwt|json\s+web\s+token)\b", re.I), ("JWT",), None, None),
     (
         "JavaScript/TypeScript",
         re.compile(r"\b(?:javascript|typescript|node\.?js|react|next\.?js)\b", re.I),
@@ -1151,13 +1153,7 @@ _JD_CAPABILITY_RULES = (
         re.compile(r"(?:\.[jt]sx?$|package\.json$)", re.I),
         None,
     ),
-    (
-        "Go",
-        re.compile(r"\b(?:golang|\bgo\b)\b", re.I),
-        ("Go",),
-        re.compile(r"(?:\.go$|go\.mod$)", re.I),
-        None,
-    ),
+    ("Go", re.compile(r"\b(?:golang|\bgo\b)\b", re.I), ("Go",), re.compile(r"(?:\.go$|go\.mod$)", re.I), None),
     (
         "Java",
         re.compile(r"\b(?:java|spring\s*boot)\b", re.I),
@@ -1193,13 +1189,35 @@ _JD_CAPABILITY_RULES = (
         re.compile(r"(?:^|/)(?:Makefile|CMakeLists\.txt|[^/]+\.sh)$", re.I),
         None,
     ),
+    (
+        "Programming",
+        re.compile(r"\b(?:programming|complete\s+program|more\s+than\s+one\s+file|organise[d]?\s+in\s+more\s+than\s+one\s+file)\b", re.I),
+        (),
+        None,
+        None,
+    ),
+    (
+        "Version Control",
+        re.compile(r"\b(?:version\s+control|\bgit\b|meaningful\s+commits|commit\s+history)\b", re.I),
+        (),
+        None,
+        None,
+    ),
+    (
+        "Data Storage",
+        re.compile(r"\b(?:storing\s+data|storage\s+format|storage\s+basics|data\s+files|write[- ]ahead\s+log|file\s+formats?)\b", re.I),
+        ("PostgreSQL", "MySQL", "SQLite"),
+        re.compile(r"\.(?:sql|jsonl|csv)$", re.I),
+        re.compile(r"\b(?:sqlite3|json\.(?:load|dump)|JSON\.parse|csv\.|open\(|fs\.(?:read|write)|FileWriter|BufferedReader|fstream|fwrite|fsync)\b"),
+    ),
 )
 
 _DOC_PATH_RE = re.compile(r"(?:^|/)(?:readme|docs?|changelog|license)(?:[./]|$)|\.md$|\.rst$|\.txt$", re.I)
+_CODE_EXT_RE = re.compile(r"\.(?:py|js|ts|jsx|tsx|java|c|cc|cpp|cxx|h|hpp|go|rs|rb|php|cs)$", re.I)
 
 
 def _is_non_doc_path(path: str) -> bool:
-    return not bool(_DOC_PATH_RE.search(path))
+    return not _is_doc_file(path)
 
 
 def detect_repo_capabilities(
@@ -1210,36 +1228,45 @@ def detect_repo_capabilities(
     build_status: str,
     head_commit: str,
     ref: str = "main",
+    commit_count: int = 0,
 ) -> dict:
-    """Detect verified capabilities strictly from non-doc committed files and build status."""
     code_techs = tech_scan.get("code_techs", {}) if tech_scan else {}
     doc_techs = tech_scan.get("doc_techs", {}) if tech_scan else {}
     non_doc_paths = [p for p in paths if _is_non_doc_path(p)]
+    code_paths = [p for p in non_doc_paths if _CODE_EXT_RE.search(p)]
 
-    blob_cache: dict[str, str] = {}
+    # Batch-read blobs once for the files we might inspect by content
+    preload_paths = code_paths[:120] + [p for p in non_doc_paths[:120] if p not in set(code_paths[:120])]
+    blob_cache: dict[str, str] = _batch_read_blobs(repo_path, ref, preload_paths, _MAX_TECH_SCAN_BYTES)
 
     def read_blob(path: str) -> str:
         if path not in blob_cache:
-            raw = _run_git(repo_path, "cat-file", "blob", f"{ref}:{path}")
-            blob_cache[path] = "" if "\x00" in raw else raw
+            try:
+                raw = _run_git(repo_path, "cat-file", "blob", f"{ref}:{path}")
+                blob_cache[path] = "" if "\x00" in raw else raw
+            except subprocess.CalledProcessError:
+                blob_cache[path] = ""
         return blob_cache[path]
 
     def make_code_evidence(path: str) -> dict:
         text = read_blob(path)
         if text.splitlines():
-            return {
-                "type": "code",
-                "repo": repo_name,
-                "path": path,
-                "start_line": 1,
-                "end_line": 1,
-            }
+            return {"type": "code", "repo": repo_name, "path": path, "start_line": 1, "end_line": 1}
         return {"type": "commit", "repo": repo_name, "commit": head_commit}
 
     verified: dict[str, dict] = {}
     doc_only: set[str] = set()
 
     for label, _, scan_keys, path_re, content_re in _JD_CAPABILITY_RULES:
+        if label == "Programming":
+            if len(code_paths) >= 2:
+                verified[label] = make_code_evidence(code_paths[0])
+            continue
+        if label == "Version Control":
+            if commit_count >= 3 and head_commit:
+                verified[label] = {"type": "commit", "repo": repo_name, "commit": head_commit}
+            continue
+
         matched_path = None
         for key in scan_keys:
             files = code_techs.get(key) or []
@@ -1278,7 +1305,6 @@ def score_project_job_relevance(
     build_status: str,
     contradicted_count: int,
 ) -> dict:
-    """Match job requirements strictly against verified code/config/build capabilities."""
     verified_caps = capabilities.get("verified", {})
     doc_only_caps = set(capabilities.get("doc_only", []))
 
@@ -1340,32 +1366,441 @@ def score_project_job_relevance(
         "doc_only_for_jd": doc_only_for_jd,
         "summary": summary,
     }
-# --------------------------------------------------------------------------- command line
-if __name__ == "__main__":
-    if len(sys.argv) < 2:
-        print("Usage: python -m src.analysis <repo_path> [resume_text_or_file]")
-        sys.exit(1)
 
-    repo = sys.argv[1]
-    commits = read_commits(repo)
-    stats = author_stats(commits)
-    big = biggest_commit_stats(commits)
 
-    short_hash = big["biggest_hash"][:7] if big["biggest_hash"] else "None"
-    print(f"Total commits: {len(commits)} | Total changed lines: {big['total_lines_changed']}")
-    print(
-        f"Biggest commit: {short_hash} "
-        f"({big['biggest_lines']} lines, {big['biggest_share'] * 100:.1f}%) - {big['biggest_subject']}"
-    )
-    for email, info in stats.items():
-        print(
-            f"  {email:<40} | count={info['count']:<3} | "
-            f"{info['first_date']} -> {info['last_date']} | "
-            f"span={info['span_minutes']} min ({info['span_days']} days)"
+_SYMBOL_PATTERNS = (
+    (".py", re.compile(r"^\s*(?:async\s+)?(?:def|class)\s+([A-Za-z_][A-Za-z0-9_]*)")),
+    (".js", re.compile(r"^\s*(?:export\s+)?(?:async\s+)?(?:function|class)\s+([A-Za-z_$][A-Za-z0-9_$]*)")),
+    (".ts", re.compile(r"^\s*(?:export\s+)?(?:async\s+)?(?:function|class|interface)\s+([A-Za-z_$][A-Za-z0-9_$]*)")),
+    (".java", re.compile(r"^\s*(?:public|private|protected)?\s*(?:static\s+)?(?:final\s+)?(?:class|interface|enum)\s+([A-Za-z_][A-Za-z0-9_]*)")),
+    (".cpp", re.compile(r"^\s*(?:class|struct)\s+([A-Za-z_][A-Za-z0-9_]*)")),
+    (".hpp", re.compile(r"^\s*(?:class|struct)\s+([A-Za-z_][A-Za-z0-9_]*)")),
+    (".h", re.compile(r"^\s*(?:class|struct)\s+([A-Za-z_][A-Za-z0-9_]*)")),
+    (".go", re.compile(r"^\s*func\s+(?:\([^)]+\)\s*)?([A-Za-z_][A-Za-z0-9_]*)")),
+)
+
+_MAX_SYMBOL_FILE_BYTES = 65536
+
+
+def extract_code_symbols(
+    repo_path: str,
+    paths: list[str],
+    ref: str = "main",
+    max_files: int = 10,
+    max_symbols: int = 16,
+) -> list[dict]:
+    candidates = []
+    for p in paths:
+        low = p.lower()
+        if not _is_non_doc_path(p) or "test" in low or low.startswith("tests/"):
+            continue
+        for ext, pat in _SYMBOL_PATTERNS:
+            if low.endswith(ext):
+                candidates.append((p, pat))
+                break
+
+    symbols: list[dict] = []
+    for path, pat in candidates[:max_files]:
+        try:
+            raw = _run_git(repo_path, "cat-file", "blob", f"{ref}:{path}")
+        except subprocess.CalledProcessError:
+            continue
+        if not raw or "\x00" in raw or len(raw.encode("utf-8", "replace")) > _MAX_SYMBOL_FILE_BYTES:
+            continue
+        lines = raw.splitlines()
+        per_file = 0
+        for line_no, line in enumerate(lines, 1):
+            m = pat.match(line)
+            if not m:
+                continue
+            name = m.group(1)
+            if name.startswith("__") and name.endswith("__"):
+                continue
+            symbols.append({"path": path, "line": line_no, "symbol": name})
+            per_file += 1
+            if per_file >= 4 or len(symbols) >= max_symbols:
+                break
+        if len(symbols) >= max_symbols:
+            break
+    return symbols
+
+
+_BLAME_VERIFIED_SHARE = 0.70
+_BLAME_CONTRADICTED_SHARE = 0.20
+_BLAME_TEAMMATE_DOMINANT_SHARE = 0.60
+_BLAME_COMPLETE_BACKEND_SHARE = 0.50
+_BLAME_MAX_FILES = 60
+
+_GENERIC_IDENTIFIERS = frozenset({
+    "app", "base", "check", "cli", "client", "code", "config", "core", "data",
+    "demo", "file", "files", "frame", "game", "index", "item", "items", "line",
+    "lines", "list", "main", "menu", "model", "models", "note", "notes", "order",
+    "orders", "play", "readme", "run", "script", "scripts", "server", "setup",
+    "status", "test", "tests", "user", "users", "util", "utils", "wallet",
+})
+
+_SUBSYSTEM_FILE_RULES = (
+    ("wallet/payment", re.compile(r"\b(?:wallet|payment|refund)\b", re.I), re.compile(r"(?:wallet|payment|refund)", re.I)),
+    ("order lifecycle", re.compile(r"\border(?:s|\s+lifecycle|\s+service|\s+status)?\b", re.I), re.compile(r"(?:^|/)order", re.I)),
+    ("REST API", re.compile(r"\b(?:rest\s*api|http\s*api|api\s*server|endpoints?)\b", re.I), re.compile(r"(?:apiserver|http|route|server)", re.I)),
+    ("menu search", re.compile(r"\bmenu(?:\s+search)?\b", re.I), re.compile(r"menu", re.I)),
+    ("notifications", re.compile(r"\b(?:notification|inbox|unread)\b", re.I), re.compile(r"(?:notif|inbox)", re.I)),
+    ("parser", re.compile(r"\bpars(?:e|er|ing)\b", re.I), re.compile(r"pars", re.I)),
+    ("storage/WAL", re.compile(r"\b(?:write[- ]ahead|wal\b|compaction|storage|database|sqlite)\b", re.I), re.compile(r"(?:wal|store|storage|db|sqlite)", re.I)),
+)
+
+_COMPLETE_CLAIM_RE = re.compile(
+    r"\b(?:built\s+the\s+(?:complete|entire|whole)|from\s+scratch\s+solo)\b",
+    re.I,
+)
+
+_ADMISSION_RE = re.compile(
+    r"\b(?:removed|not\s+implemented|wasn['’]t\s+implemented|never\s+(?:built|implemented|added)|"
+    r"left\s+(?:it\s+)?in\s+(?:the\s+)?readme|forgot\s+to\s+(?:remove|update)|not\s+in\s+main|"
+    r"absent\s+from\s+main|teammate|another\s+(?:member|author)|didn['’]t\s+write|did\s+not\s+write)\b",
+    re.I,
+)
+
+
+def compute_file_blame_ownership(
+    repo_path: str,
+    paths: list[str],
+    candidate_email: Optional[str],
+    ref: str = "main",
+) -> dict:
+    """Compute per-file and overall code line authorship via git blame --line-porcelain."""
+    if not candidate_email:
+        return {"files": {}, "overall_share": None, "total_lines": 0, "candidate_lines": 0}
+
+    cand_low = candidate_email.strip().lower()
+    code_paths = [p for p in paths if _is_non_doc_path(p) and _CODE_EXT_RE.search(p)][:_BLAME_MAX_FILES]
+    file_stats: dict[str, dict] = {}
+    total_all = 0
+    cand_all = 0
+
+    for path in code_paths:
+        try:
+            raw = _run_git(repo_path, "blame", "--line-porcelain", ref, "--", path)
+        except subprocess.CalledProcessError:
+            continue
+        if not raw:
+            continue
+        cur_sha: Optional[str] = None
+        line_emails: list[str] = []
+
+        for line in raw.splitlines():
+            if len(line) >= 40 and all(c in "0123456789abcdef" for c in line[:40]):
+                parts = line.split()
+                if len(parts) >= 3 and parts[1].isdigit() and parts[2].isdigit():
+                    cur_sha = parts[0]
+            elif line.startswith("author-mail ") and cur_sha is not None:
+                mail = line[len("author-mail "):].strip().strip("<>").lower()
+                line_emails.append(mail)
+
+        if not line_emails:
+            continue
+
+        counts: dict[str, int] = defaultdict(int)
+        for mail in line_emails:
+            counts[mail] += 1
+
+        n_lines = len(line_emails)
+        c_lines = counts.get(cand_low, 0)
+        other_pairs = [(m, cnt) for m, cnt in counts.items() if m != cand_low]
+        other_pairs.sort(key=lambda x: (-x[1], x[0]))
+        top_other_mail = other_pairs[0][0] if other_pairs else None
+        top_other_share = (other_pairs[0][1] / float(n_lines)) if other_pairs else 0.0
+
+        file_stats[path] = {
+            "total_lines": n_lines,
+            "candidate_lines": c_lines,
+            "candidate_share": round(c_lines / float(n_lines), 4),
+            "top_other_author": top_other_mail,
+            "top_other_share": round(top_other_share, 4),
+        }
+        total_all += n_lines
+        cand_all += c_lines
+
+    overall = round(cand_all / float(total_all), 4) if total_all > 0 else None
+    return {
+        "files": file_stats,
+        "overall_share": overall,
+        "total_lines": total_all,
+        "candidate_lines": cand_all,
+    }
+
+
+def check_claim_authorship_blame(
+    sentence: str,
+    blame_report: Optional[dict],
+    author_count: int = 1,
+) -> Optional[dict]:
+    """Verify or contradict subsystem authorship claims against per-file git blame shares."""
+    if not sentence or not blame_report or author_count < 2:
+        return None
+    file_stats = blame_report.get("files") or {}
+    if not file_stats:
+        return None
+
+    if re.search(r"\b\d+\s+(?:unit|api|integration)?\s*tests?\b", sentence, re.I):
+        return None
+
+    matched_subsystems = []
+    for sub_label, claim_re, file_re in _SUBSYSTEM_FILE_RULES:
+        if not claim_re.search(sentence):
+            continue
+        sub_files = [
+            (p, st) for p, st in file_stats.items()
+            if file_re.search(p) and "test" not in p.lower()
+        ]
+        if not sub_files:
+            continue
+        tot_l = sum(st["total_lines"] for _, st in sub_files)
+        cand_l = sum(st["candidate_lines"] for _, st in sub_files)
+        if tot_l == 0:
+            continue
+        share = cand_l / float(tot_l)
+        top_other = max((st["top_other_share"] for _, st in sub_files), default=0.0)
+        matched_subsystems.append({
+            "label": sub_label,
+            "files": [p for p, _ in sub_files],
+            "share": share,
+            "top_other_share": top_other,
+            "total_lines": tot_l,
+        })
+
+    overall_share = blame_report.get("overall_share")
+    claims_complete = bool(_COMPLETE_CLAIM_RE.search(sentence))
+
+    contradicted_subs = [
+        s for s in matched_subsystems
+        if s["share"] <= _BLAME_CONTRADICTED_SHARE and s["top_other_share"] >= _BLAME_TEAMMATE_DOMINANT_SHARE
+    ]
+    verified_subs = [
+        s for s in matched_subsystems
+        if s["share"] >= _BLAME_VERIFIED_SHARE and s["total_lines"] >= 10
+    ]
+
+    if contradicted_subs:
+        details = "; ".join(
+            f"{s['label']} ({', '.join(os.path.basename(f) for f in s['files'][:2])}: "
+            f"{s['share'] * 100:.0f}% candidate vs {s['top_other_share'] * 100:.0f}% teammate)"
+            for s in contradicted_subs[:3]
         )
+        ev_files = [f for s in contradicted_subs for f in s["files"]][:3]
+        return {
+            "status": "contradicted",
+            "note": f"git blame shows low candidate authorship on claimed area(s): {details}",
+            "files": ev_files,
+        }
 
-    if len(sys.argv) > 2:
-        arg = sys.argv[2]
-        resume_text = open(arg, encoding="utf-8").read() if arg.endswith(".txt") else arg
-        matched = match_candidate_email(resume_text, list(stats.keys()))
-        print(f"Matched candidate email: {matched or 'None (Inconclusive)'}")
+    if claims_complete and overall_share is not None and overall_share < _BLAME_COMPLETE_BACKEND_SHARE:
+        return {
+            "status": "contradicted",
+            "note": (
+                f"git blame shows candidate authored {overall_share * 100:.0f}% of non-doc code lines "
+                f"across {author_count} contributors, contradicting 'complete' solo authorship"
+            ),
+            "files": list(file_stats.keys())[:2],
+        }
+
+    if verified_subs and not contradicted_subs:
+        details = "; ".join(
+            f"{s['label']} ({', '.join(os.path.basename(f) for f in s['files'][:2])}: {s['share'] * 100:.0f}% candidate)"
+            for s in verified_subs[:3]
+        )
+        ev_files = [f for s in verified_subs for f in s["files"]][:3]
+        return {
+            "status": "verified",
+            "note": f"git blame confirms candidate authorship: {details}",
+            "files": ev_files,
+        }
+
+    return None
+
+
+def _collect_repo_identifiers(paths: list[str], symbols: list[dict]) -> set[str]:
+    """Build normalized set of real repository filenames, stems, and defined symbols."""
+    idents: set[str] = set()
+    for p in paths:
+        if not _is_non_doc_path(p):
+            continue
+        base = os.path.basename(p).lower()
+        idents.add(base)
+        stem, ext = os.path.splitext(base)
+        if ext and len(stem) >= 4 and stem not in _GENERIC_IDENTIFIERS:
+            idents.add(stem)
+    for sym in symbols or []:
+        name = str(sym.get("symbol", "")).strip()
+        low = name.lower()
+        if len(low) >= 4 and low not in _GENERIC_IDENTIFIERS:
+            idents.add(low)
+    return idents
+
+
+def _matched_answer_identifiers(answer: str, repo_idents: set[str]) -> list[str]:
+    tokens = set(re.findall(r"[A-Za-z_][A-Za-z0-9_./-]*", answer.lower()))
+    matched = []
+    for tok in sorted(tokens):
+        if tok in repo_idents:
+            matched.append(tok)
+        elif "/" in tok:
+            tail = tok.rsplit("/", 1)[-1]
+            if tail in repo_idents:
+                matched.append(tail)
+    return sorted(set(matched))
+
+
+_QUESTION_CODE_REF_RE = re.compile(
+    r"(?:`[^`]+`|\b[A-Za-z0-9_./-]+\.(?:py|js|ts|java|c|cpp|h|hpp|go|rs|sql)\b"
+    r"|\b[a-z]+_[a-z0-9_]+\b|\b[a-z]+[A-Z][A-Za-z0-9_]*\b|\b[A-Z][a-zA-Z0-9]+\.[a-zA-Z0-9_]+\b)"
+)
+
+
+def _question_identifier_set(question: str, paths: list[str], symbols: list[dict]) -> set[str]:
+    """Return normalized repo files/symbols explicitly targeted by the question (empty if none)."""
+    if not question:
+        return set()
+    repo_idents = _collect_repo_identifiers(paths, symbols)
+    raw_refs = _QUESTION_CODE_REF_RE.findall(question)
+    targeted: set[str] = set()
+    matched_paths: set[str] = set()
+
+    for ref in raw_refs:
+        cleaned = ref.strip("`").lower()
+        pieces = re.split(r"[:./\\]+", cleaned)
+        candidates = {cleaned, cleaned.rsplit("/", 1)[-1]} | {tok for tok in pieces if len(tok) >= 4}
+        for cand in candidates:
+            if cand in repo_idents:
+                targeted.add(cand)
+        for path in paths:
+            if not _is_non_doc_path(path):
+                continue
+            p_low = path.lower()
+            base = os.path.basename(p_low)
+            stem, _ = os.path.splitext(base)
+            if cleaned in (p_low, base) or (len(stem) >= 4 and stem in candidates):
+                matched_paths.add(p_low)
+                targeted.add(base)
+                if len(stem) >= 4 and stem not in _GENERIC_IDENTIFIERS:
+                    targeted.add(stem)
+
+    for sym in symbols or []:
+        if str(sym.get("path", "")).lower() in matched_paths:
+            sname = str(sym.get("symbol", "")).strip().lower()
+            if len(sname) >= 4 and sname not in _GENERIC_IDENTIFIERS:
+                targeted.add(sname)
+
+    return targeted
+
+
+def gate_answer_signal(
+    model_signal: str,
+    model_depth: int,
+    candidate_answer: str,
+    paths: list[str],
+    symbols: list[dict],
+    tech_scan: Optional[dict],
+    probe_type: str = "understanding",
+    had_injection: bool = False,
+    question: str = "",
+) -> dict:
+    """Deterministically enforce trust, question-relevance, anti-bluffing, and fairness guards."""
+    if (
+        not had_injection
+        and probe_type in ("contradicted_claim", "contradicted_timeline", "blame_contradiction")
+        and _ADMISSION_RE.search(candidate_answer)
+    ):
+        return {
+            "signal": "verified",
+            "depth_level": 1,
+            "note": "Candidate honestly acknowledged the discrepancy with the committed repository.",
+            "follow_up": None,
+            "matched_identifiers": [],
+        }
+
+    if tech_scan:
+        tc = check_technology_claim(candidate_answer, tech_scan)
+        if tc["status"] == "contradicted":
+            missing = ", ".join(tc["missing_techs"])
+            return {
+                "signal": "contradicted",
+                "depth_level": 0,
+                "note": f"Answer claims {missing}, which is absent from committed code/config on main.",
+                "follow_up": None,
+                "matched_identifiers": [],
+            }
+
+    if had_injection:
+        return {
+            "signal": "unclear",
+            "depth_level": 0,
+            "note": "Prompt-injection directive detected in answer; forced to unclear.",
+            "follow_up": "Please answer the technical question directly using concrete details from your code.",
+            "matched_identifiers": [],
+        }
+
+    # Fairness: honest explanation of a discrepancy (e.g., squashed/migrated history) does not need
+    # arbitrary code-identifier counts; accept model-verified reconciliation at depth 1.
+    if (
+        probe_type in ("contradicted_claim", "contradicted_timeline", "blame_contradiction")
+        and model_signal == "verified"
+    ):
+        return {
+            "signal": "verified",
+            "depth_level": 1,
+            "note": None,
+            "follow_up": None,
+            "matched_identifiers": [],
+        }
+
+    signal = model_signal if model_signal in ("verified", "unclear") else "unclear"
+    depth = model_depth if isinstance(model_depth, int) and 0 <= model_depth <= 4 else 0
+    if signal != "verified":
+        return {
+            "signal": "unclear",
+            "depth_level": 0,
+            "note": None,
+            "follow_up": None,
+            "matched_identifiers": [],
+        }
+
+    repo_idents = _collect_repo_identifiers(paths, symbols)
+    matched = _matched_answer_identifiers(candidate_answer, repo_idents)
+    q_idents = _question_identifier_set(question, paths, symbols)
+
+    if q_idents and not (set(matched) & q_idents):
+        return {
+            "signal": "unclear",
+            "depth_level": 0,
+            "note": (
+                "Answer did not reference the specific file or symbol asked about in the question; "
+                "downgraded to unclear."
+            ),
+            "follow_up": "Could you address the specific file or function I asked about?",
+            "matched_identifiers": matched,
+        }
+
+    targeted_question = bool(q_idents) or probe_type in ("design_reasoning", "custom")
+    min_req = 1 if targeted_question else 2
+    if len(matched) < min_req:
+        return {
+            "signal": "unclear",
+            "depth_level": 0,
+            "note": (
+                f"Answer lacked concrete repository file or symbol names "
+                f"(found {len(matched)}, need >= {min_req}); downgraded to unclear."
+            ),
+            "follow_up": "Which file or function does that? Please name it.",
+            "matched_identifiers": matched,
+        }
+
+    if depth >= 4 and len(matched) < 4:
+        depth = 3
+    return {
+        "signal": "verified",
+        "depth_level": max(1, depth),
+        "note": None,
+        "follow_up": None,
+        "matched_identifiers": matched,
+    }
